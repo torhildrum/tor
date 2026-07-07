@@ -25,6 +25,8 @@ from src.analysis.bond_portfolio import BucketRec
 # Per-bucket yield shocks in basis points (short / medium / long).
 SCENARIO_PRESETS: dict[str, dict[str, float]] = {
     "Fed cuts 100bp (bull steepener)": {"short": -100, "medium": -60, "long": -35},
+    "Fed cuts 50bp (front-led)": {"short": -50, "medium": -30, "long": -15},
+    "Fed cuts 25bp": {"short": -25, "medium": -15, "long": -8},
     "Hard landing (deep easing)": {"short": -200, "medium": -140, "long": -90},
     "Soft landing": {"short": -75, "medium": -50, "long": -30},
     "Inflation re-accelerates (bear flattener)": {"short": 100, "medium": 70, "long": 50},

@@ -10,6 +10,7 @@ Provide it via .streamlit/secrets.toml (FRED_API_KEY = "...") or the sidebar.
 from __future__ import annotations
 
 import math
+import dataclasses
 from datetime import datetime
 
 import numpy as np
@@ -31,9 +32,13 @@ from src.analysis.business_cycle import detect_cycle, PHASES
 from src.analysis.bond_outlook import build_outlook
 from src.analysis.zeberg import (
     analyze_zeberg, ICEBERG_THRESHOLD, SINKING_THRESHOLD, PHASE_META,
+    BASE_DURATION, FLOOR_DURATION, HOSTILITY_INFL_LO,
 )
 from src.analysis.bond_portfolio import build_recommendation, BUCKETS, compute_risk
 from src.analysis.recession_model import fit_recession_model
+from src.analysis.conviction import compute_regime
+from src.analysis.diagnostics import signal_hit_rate
+from src.analysis.montecarlo import simulate_duration_fan
 from src.analysis.trades import SCENARIO_PRESETS, run_scenarios, run_custom_scenario, rv_ideas, reprice_parallel
 from src.analysis.backtest import backtest_rotator
 from src.notifications.emailer import send_email_alert
@@ -43,7 +48,7 @@ st.set_page_config(
     page_title="Macro Cycle Dashboard",
     page_icon="📈",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 
@@ -133,6 +138,21 @@ def load_auction_data() -> pd.DataFrame:
     return treasury_api.fetch_recent_auctions(limit=60)
 
 
+@st.cache_data(ttl=60 * 30, show_spinner="Loading vintage snapshot…")
+def load_vintage_snapshot(api_key: str, start: str, as_of: str):
+    """Fetch KPI/yield/external series as they were known on ``as_of`` (ALFRED vintage)."""
+    kpi_ids = [i.series_id for i in INDICATORS]
+    y_ids = ([yp.series_id for yp in YIELD_CURVE] + [s["id"] for s in CURVE_SPREADS] + ["T10YIE"])
+    ext_ids = ["SOFR", "DFEDTARU", "DFEDTARL"]
+    kpi_raw, _ = service.get_fred_many(kpi_ids, api_key, start, 24.0,
+                                       realtime_start=as_of, realtime_end=as_of)
+    y_raw, _ = service.get_fred_many(y_ids, api_key, start, 24.0,
+                                     realtime_start=as_of, realtime_end=as_of)
+    e_raw, _ = service.get_fred_many(ext_ids, api_key, start, 24.0,
+                                     realtime_start=as_of, realtime_end=as_of)
+    return kpi_raw, y_raw, e_raw
+
+
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
@@ -212,136 +232,322 @@ def _recency_reliability(results: dict, stale_days: int = 14) -> tuple[float, pd
     return reliability, pd.DataFrame(rows).sort_values("Age (days)")
 
 
+def _download_csv(df: pd.DataFrame, filename: str, key: str,
+                  label: str = "⬇ Download CSV") -> None:
+    """Render a one-click CSV download button for a dataframe."""
+    if df is None or getattr(df, "empty", True):
+        return
+    try:
+        st.download_button(label, df.to_csv(index=False).encode("utf-8"),
+                           file_name=filename, mime="text/csv", key=key)
+    except Exception:
+        pass
 
-# --------------------------------------------------------------------------- #
-# Sidebar
-# --------------------------------------------------------------------------- #
-def sidebar() -> tuple[str | None, str, float, dict, str | None]:
-    st.sidebar.title("⚙️ Configuration")
 
-    stored = fred_client.resolve_api_key()
-    key_input = st.sidebar.text_input(
-        "FRED API key",
-        value="",
-        type="password",
-        placeholder="stored in secrets.toml or paste here",
-        help="Free key: https://fredaccount.stlouisfed.org/apikeys",
-    )
-    api_key = key_input.strip() or stored
-
-    start_year = st.sidebar.slider("History start year", 1980, datetime.now().year - 2, 1995)
-    start = f"{start_year}-01-01"
-
-    max_age = st.sidebar.slider(
-        "Data freshness window (hours)", 1, 168, 12,
-        help="Cached data younger than this is reused; older data is refetched from source.",
-    )
-
-    st.sidebar.markdown("---")
-    st.sidebar.markdown("**Historical vintage mode (ALFRED)**")
-    use_vintage = st.sidebar.checkbox(
-        "Use point-in-time vintage snapshot",
-        value=False,
-        help="When enabled, FRED requests include realtime_start/realtime_end to avoid revised history bias.",
-    )
-    vintage_date = st.sidebar.date_input(
-        "Vintage as-of date",
-        value=datetime.utcnow().date(),
-        disabled=not use_vintage,
-    )
-    realtime_end = vintage_date.strftime("%Y-%m-%d") if use_vintage else None
-
-    st.sidebar.markdown("**Data cache**")
-    c1, c2 = st.sidebar.columns(2)
-    if c1.button("↻ Refresh stale", use_container_width=True,
-                 help="Re-check freshness and fetch only outdated series."):
-        st.cache_data.clear()
-        st.rerun()
-    if c2.button("⟲ Force refetch", use_container_width=True,
-                 help="Clear the local store and pull everything fresh."):
-        store.clear()
-        st.cache_data.clear()
-        st.rerun()
-
-    info = store.summary()
-    if info["series"]:
-        last = info["last_fetched"]
-        last_txt = last[:16].replace("T", " ") if last else "—"
-        st.sidebar.caption(
-            f"🗄️ {info['series']} series · {info['observations']:,} points\n\n"
-            f"Last update: {last_txt} UTC"
+def _signal_divergence(z) -> tuple[bool, str]:
+    """Detect leading vs coincident divergence and return an explanation."""
+    lead, coin = z.leading, z.coincident
+    lead_up = z.leading_slope > 0
+    if lead > 0.1 and coin < -0.3:
+        return True, (
+            f"⚠️ **Signal conflict — leading vs coincident diverge.** Leading composite is "
+            f"**above** equilibrium ({lead:+.2f}σ{', rising' if lead_up else ''}) while coincident "
+            f"is still **deeply negative** ({coin:+.2f}σ) — a classic **late-contraction / "
+            "early-recovery** setup. The high macro recession reading is *backward-looking* "
+            "(driven by the lagging coincident trough); leading indicators — and usually the yield "
+            "curve — point to improvement ahead. Weight duration-extension signals accordingly."
         )
+    if lead < -0.3 and coin > 0.1:
+        return True, (
+            f"⚠️ **Signal conflict — leading vs coincident diverge.** Leading composite has rolled "
+            f"**below** equilibrium ({lead:+.2f}σ) while coincident is still **positive** "
+            f"({coin:+.2f}σ) — an **early-slowdown** setup. Current activity looks fine but forward "
+            "momentum has turned; the coincident read lags the deterioration leading is flagging."
+        )
+    return False, ""
+
+
+def _render_exec_summary(zeberg, cycle, outlook, curve_prob, rel) -> None:
+    """Compact 4-bullet executive summary at the top of the Overview."""
+    if zeberg is not None:
+        z = zeberg.state
+        phase, mstate, seq_prob = z.phase, z.market_state, z.recession_prob
+        try:
+            tgt = float(zeberg.target_duration.iloc[-1])
+            tilt = float(zeberg.tilt_series.iloc[-1])
+            capped = bool(zeberg.guardrail_capped.iloc[-1] > 0)
+        except Exception:
+            tgt, tilt, capped = float("nan"), 0.0, False
+        if capped:
+            dur_txt = f"**defensive ~{tgt:.1f}y** — policy/inflation guardrail active (long duration capped)"
+        elif tilt > 0.1:
+            dur_txt = f"**long-duration bias ~{tgt:.1f}y**"
+        elif tilt < -0.1:
+            dur_txt = f"**reduced duration ~{tgt:.1f}y**"
+        else:
+            dur_txt = f"**neutral ~{tgt:.1f}y**"
+        rec_txt = f"{seq_prob:.0f}% macro-sequencing" + (
+            f" vs {curve_prob:.0f}% curve model" if curve_prob is not None else "")
+        regime_line = f"**Regime:** {phase} · market state {mstate}  ·  recession odds {rec_txt}"
     else:
-        st.sidebar.caption("🗄️ Local store empty — first load will fetch from source.")
+        rec_txt = f"{cycle.recession_prob:.0f}%"
+        dur_txt = "see Bond Outlook tab"
+        regime_line = f"**Regime:** {cycle.phase}  ·  recession odds {rec_txt}"
 
-    st.sidebar.markdown("---")
-    if api_key:
-        st.sidebar.success("FRED key detected." if stored and not key_input else "Using provided key.")
+    rel_flag = " — ⚠️ **stale, refresh before acting**" if rel < 0.6 else ""
+    try:
+        container = st.container(border=True)
+    except TypeError:  # older streamlit
+        container = st.container()
+    with container:
+        st.markdown("#### 📌 Executive summary")
+        st.markdown(
+            f"- {regime_line}\n"
+            f"- **Duration stance:** {dur_txt}\n"
+            f"- **Long end:** {outlook.long.bias.lower()} ({outlook.long.conviction.lower()} "
+            f"conviction)  ·  **curve:** {outlook.curve_bias}\n"
+            f"- **Data reliability:** {rel*100:.0f}%{rel_flag}"
+        )
+
+
+def _render_conviction(regime) -> None:
+    """Render the overall regime score + conviction meter with a breakdown."""
+    score = regime.score
+    if score >= 0.1:
+        color, arrow = "green", "▲"
+    elif score <= -0.1:
+        color, arrow = "red", "▼"
     else:
-        st.sidebar.warning("Enter a FRED API key to load data.")
-
-    st.sidebar.caption(
-        "Data: FRED (macro & yields), yfinance (cross-asset). "
-        "Educational tool — not investment advice."
+        color, arrow = "orange", "▬"
+    st.markdown(
+        f"**Overall regime:** :{color}[{regime.label}] {arrow}  ·  conviction "
+        f"**{regime.conviction_label}** ({regime.conviction*100:.0f}%)"
     )
+    cc1, cc2 = st.columns(2)
+    with cc1:
+        st.progress(min(1.0, max(0.0, (score + 1.0) / 2.0)),
+                    text=f"Regime score {score:+.2f}  (−1 contraction … +1 expansion)")
+    with cc2:
+        st.progress(min(1.0, max(0.0, regime.conviction)),
+                    text=f"Conviction {regime.conviction*100:.0f}%")
+    st.caption(regime.note)
+    if regime.components:
+        with st.expander("Signal breakdown", expanded=False):
+            cdf = pd.DataFrame(
+                [{"Signal": n, "Sub-score": v} for n, v in regime.components]
+            )
+            st.dataframe(
+                cdf.style.format({"Sub-score": "{:+.2f}"})
+                .map(lambda v: _rdylgn(v, -1, 1) if isinstance(v, (int, float)) else "",
+                     subset=["Sub-score"]),
+                use_container_width=True, height=240,
+            )
+            st.caption("Sub-scores oriented so **+ = expansion / risk-on**, **− = contraction / risk-off**.")
 
-    st.sidebar.markdown("---")
-    st.sidebar.markdown("**Email notifications**")
-    secret_email = st.secrets.get("EMAIL", {}) if hasattr(st, "secrets") else {}
 
-    email_enabled = st.sidebar.checkbox(
-        "Enable email alerts",
-        value=bool(secret_email.get("enabled", False)),
-        help="Sends an email when high-severity (red) nowcast alerts are triggered.",
-    )
-    smtp_host = st.sidebar.text_input(
-        "SMTP host",
-        value=str(secret_email.get("smtp_host", "")),
-        placeholder="smtp.gmail.com",
-    )
-    smtp_port = st.sidebar.number_input(
-        "SMTP port",
-        min_value=1,
-        max_value=65535,
-        value=int(secret_email.get("smtp_port", 587)),
-        step=1,
-    )
-    use_tls = st.sidebar.checkbox("Use STARTTLS", value=bool(secret_email.get("use_tls", True)))
-    use_ssl = st.sidebar.checkbox("Use SSL", value=bool(secret_email.get("use_ssl", False)))
-    username = st.sidebar.text_input("SMTP username", value=str(secret_email.get("username", "")))
-    password_input = st.sidebar.text_input("SMTP password", value="", type="password")
-    from_email = st.sidebar.text_input("From email", value=str(secret_email.get("from_email", "")))
-    to_email = st.sidebar.text_input("Recipient email", value=str(secret_email.get("to_email", "")))
-    cooldown_min = st.sidebar.slider(
-        "Email cooldown (minutes)",
-        min_value=15,
-        max_value=1440,
-        value=int(secret_email.get("cooldown_min", 240)),
-        step=15,
-        help="Minimum wait before repeating the same high-severity alert email.",
-    )
+def _briefing_markdown(zeberg, cycle, outlook, regime, curve_prob, rel) -> str:
+    """Build a shareable one-page markdown briefing of the current read."""
+    now = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+    out = [f"# Macro Cycle Briefing — {now}", "", "## Regime"]
+    if zeberg is not None:
+        z = zeberg.state
+        try:
+            tgt = float(zeberg.target_duration.iloc[-1])
+            tilt = float(zeberg.tilt_series.iloc[-1])
+        except Exception:
+            tgt, tilt = float("nan"), 0.0
+        out.append(f"- Cycle phase: **{z.phase}** · market state **{z.market_state}**")
+        out.append(f"- Recession odds: {z.recession_prob:.0f}% macro-sequencing"
+                   + (f" / {curve_prob:.0f}% yield-curve model" if curve_prob is not None else ""))
+        out.append(f"- Duration stance: target ~{tgt:.1f}y (tilt {tilt:+.2f})")
+    else:
+        out.append(f"- Cycle phase: **{cycle.phase}** · recession odds {cycle.recession_prob:.0f}%")
+    out.append(f"- Overall regime score: {regime.score:+.2f} ({regime.label}); "
+               f"conviction {regime.conviction*100:.0f}% ({regime.conviction_label})")
+    out += ["", "## Bond outlook",
+            f"- Short end (≤2Y): {outlook.short.bias} ({outlook.short.conviction} conviction)",
+            f"- Long end (10Y+): {outlook.long.bias} ({outlook.long.conviction} conviction)",
+            f"- Curve: {outlook.curve_bias}",
+            f"- Summary: {outlook.summary}",
+            "", "## Data quality", f"- Reliability: {rel*100:.0f}%",
+            "", "_Educational / heuristic tool — not investment advice._"]
+    return "\n".join(out)
 
-    email_cfg = {
-        "enabled": email_enabled,
-        "smtp_host": smtp_host,
-        "smtp_port": int(smtp_port),
-        "use_tls": use_tls,
-        "use_ssl": use_ssl,
-        "username": username,
-        "password": password_input or str(secret_email.get("password", "")),
-        "from_email": from_email,
-        "to_email": to_email,
-        "cooldown_min": int(cooldown_min),
-    }
 
-    return api_key, start, float(max_age), email_cfg, realtime_end
+# --------------------------------------------------------------------------- #
+# Settings (gear popover — no persistent sidebar)
+# --------------------------------------------------------------------------- #
+def settings_panel() -> tuple[str | None, str, float, dict, str | None, dict]:
+    """Render all configuration inside a ⚙️ gear popover/overlay (not a sidebar)."""
+    _pop = getattr(st, "popover", None)
+    container = (_pop("⚙️ Settings", use_container_width=False)
+                 if _pop else st.expander("⚙️ Settings", expanded=False))
+    with container:
+        stored = fred_client.resolve_api_key()
+        key_input = st.text_input(
+            "FRED API key", value="", type="password",
+            placeholder="stored in secrets.toml or paste here",
+            help="Free key: https://fredaccount.stlouisfed.org/apikeys",
+        )
+        api_key = key_input.strip() or stored
+        if api_key:
+            st.success("FRED key detected." if stored and not key_input else "Using provided key.")
+        else:
+            st.warning("Enter a FRED API key to load data.")
+
+        start_year = st.slider("History start year", 1980, datetime.now().year - 2, 1995)
+        start = f"{start_year}-01-01"
+        max_age = st.slider(
+            "Data freshness window (hours)", 1, 168, 12,
+            help="Cached data younger than this is reused; older data is refetched from source.",
+        )
+
+        st.markdown("**Data cache**")
+        c1, c2 = st.columns(2)
+        if c1.button("↻ Refresh stale", use_container_width=True,
+                     help="Re-check freshness and fetch only outdated series."):
+            st.cache_data.clear()
+            st.rerun()
+        if c2.button("⟲ Force refetch", use_container_width=True,
+                     help="Clear the local store and pull everything fresh."):
+            store.clear()
+            st.cache_data.clear()
+            st.rerun()
+        info = store.summary()
+        if info["series"]:
+            last = info["last_fetched"]
+            last_txt = last[:16].replace("T", " ") if last else "—"
+            st.caption(f"🗄️ {info['series']} series · {info['observations']:,} points · "
+                       f"last {last_txt} UTC")
+        else:
+            st.caption("🗄️ Local store empty — first load will fetch from source.")
+
+        st.markdown("---")
+        st.markdown("**🕰️ Historical vintage (ALFRED)**")
+        use_vintage = st.checkbox(
+            "Use point-in-time vintage snapshot", value=False,
+            help="When enabled, FRED requests include realtime_start/end to avoid revised-history bias.",
+        )
+        vintage_date = st.date_input(
+            "Vintage as-of date", value=datetime.utcnow().date(), disabled=not use_vintage,
+        )
+        realtime_end = vintage_date.strftime("%Y-%m-%d") if use_vintage else None
+
+        st.markdown("---")
+        st.markdown("**🎛️ Customize composites**")
+        st.caption("Emphasize layers or drop noisy series (affects composites, cycle & duration signal).")
+        lead_w = st.slider("Leading weight ×", 0.0, 2.0, 1.0, 0.1, key="cust_lead")
+        coin_w = st.slider("Coincident weight ×", 0.0, 2.0, 1.0, 0.1, key="cust_coin")
+        lag_w = st.slider("Lagging weight ×", 0.0, 2.0, 1.0, 0.1, key="cust_lag")
+        excluded = st.multiselect(
+            "Exclude indicators", options=[i.name for i in INDICATORS],
+            default=[], key="cust_excl",
+        )
+        if excluded or (lead_w, coin_w, lag_w) != (1.0, 1.0, 1.0):
+            st.caption(f"⚙️ {len(excluded)} excluded · layer × "
+                       f"L{lead_w:.1f}/C{coin_w:.1f}/Lg{lag_w:.1f} — custom view active.")
+        custom = {
+            "layer_mult": {"leading": lead_w, "coincident": coin_w, "lagging": lag_w},
+            "excluded": set(excluded),
+        }
+
+        st.markdown("---")
+        st.markdown("**📧 Email notifications**")
+        secret_email = st.secrets.get("EMAIL", {}) if hasattr(st, "secrets") else {}
+        email_enabled = st.checkbox(
+            "Enable email alerts", value=bool(secret_email.get("enabled", False)),
+            help="Sends an email when high-severity (red) nowcast alerts are triggered.",
+        )
+        smtp_host = st.text_input("SMTP host", value=str(secret_email.get("smtp_host", "")),
+                                  placeholder="smtp.gmail.com")
+        smtp_port = st.number_input("SMTP port", min_value=1, max_value=65535,
+                                    value=int(secret_email.get("smtp_port", 587)), step=1)
+        use_tls = st.checkbox("Use STARTTLS", value=bool(secret_email.get("use_tls", True)))
+        use_ssl = st.checkbox("Use SSL", value=bool(secret_email.get("use_ssl", False)))
+        username = st.text_input("SMTP username", value=str(secret_email.get("username", "")))
+        password_input = st.text_input("SMTP password", value="", type="password")
+        from_email = st.text_input("From email", value=str(secret_email.get("from_email", "")))
+        to_email = st.text_input("Recipient email", value=str(secret_email.get("to_email", "")))
+        cooldown_min = st.slider(
+            "Email cooldown (minutes)", min_value=15, max_value=1440,
+            value=int(secret_email.get("cooldown_min", 240)), step=15,
+            help="Minimum wait before repeating the same high-severity alert email.",
+        )
+        email_cfg = {
+            "enabled": email_enabled,
+            "smtp_host": smtp_host,
+            "smtp_port": int(smtp_port),
+            "use_tls": use_tls,
+            "use_ssl": use_ssl,
+            "username": username,
+            "password": password_input or str(secret_email.get("password", "")),
+            "from_email": from_email,
+            "to_email": to_email,
+            "cooldown_min": int(cooldown_min),
+        }
+
+        st.caption("Data: FRED (macro & yields), yfinance (cross-asset). Educational — not advice.")
+
+    return api_key, start, float(max_age), email_cfg, realtime_end, custom
+
+
+def _customize_indicators(base, custom):
+    """Apply user layer-weight multipliers and exclusions to the indicator set."""
+    if not custom:
+        return list(base)
+    excluded = custom.get("excluded", set())
+    lm = custom.get("layer_mult", {})
+    out = []
+    for ind in base:
+        if ind.name in excluded:
+            continue
+        m = lm.get(ind.cycle_role, 1.0)
+        out.append(ind if m == 1.0 else dataclasses.replace(ind, weight=ind.weight * m))
+    return out
 
 
 # --------------------------------------------------------------------------- #
 # Tabs
 # --------------------------------------------------------------------------- #
 def tab_overview(results, cycle, outlook, yields, zeberg, nowcast,
-                 max_age_hours: float, email_cfg: dict):
+                 max_age_hours: float, email_cfg: dict, rec_model=None):
+    curve_prob = rec_model.current_prob if (rec_model is not None and rec_model.ok) else None
+    _rec_help = (
+        "Macro-sequencing estimate, consistent with the cycle phase (leading/"
+        "coincident composites). 'Curve model' is the independent calibrated "
+        "10Y-3M probit; the two diverge when the curve has re-steepened but "
+        "coincident activity is still weak (or vice-versa)."
+    )
+    rel, _ = _recency_reliability(results, stale_days=max(7, int(max_age_hours // 24) + 3))
+    _render_exec_summary(zeberg, cycle, outlook, curve_prob, rel)
+
+    # Overall regime & conviction — blends phase, both recession odds, nowcasts.
+    _wei = _latest_value(nowcast.get("WEI")) if nowcast else float("nan")
+    _sahm = _latest_value(nowcast.get("SAHMREALTIME")) if nowcast else float("nan")
+    _seq_prob = zeberg.state.recession_prob if zeberg is not None else cycle.recession_prob
+    _lead_v = zeberg.state.leading if zeberg is not None else cycle.growth_score
+    _coin_v = zeberg.state.coincident if zeberg is not None else None
+    _regime = compute_regime(
+        _lead_v, _coin_v, _seq_prob, curve_prob,
+        sahm=(None if math.isnan(_sahm) else _sahm),
+        wei=(None if math.isnan(_wei) else _wei),
+        reliability=rel,
+    )
+    _render_conviction(_regime)
+
+    _brief = _briefing_markdown(zeberg, cycle, outlook, _regime, curve_prob, rel)
+    st.download_button("⬇ Download briefing (.md)", _brief.encode("utf-8"),
+                       file_name="macro_briefing.md", mime="text/markdown", key="dl_brief")
+
+    if rel < 0.6:
+        st.warning(
+            f"🗄️ **Data reliability {rel*100:.0f}%** — several series are stale. Use "
+            "**↻ Refresh stale** in the sidebar before acting on this read."
+        )
+    if zeberg is not None:
+        _diverging, _div_msg = _signal_divergence(zeberg.state)
+        if _diverging:
+            st.warning(_div_msg)
     if zeberg is not None:
         z = zeberg.state
         state_color = "red" if z.market_state.endswith("RISK_OFF") else (
@@ -359,11 +565,12 @@ def tab_overview(results, cycle, outlook, yields, zeberg, nowcast,
             box = st.error if z.sinking_event else st.warning
             box("  \n".join(badges))
 
-        rel, _ = _recency_reliability(results, stale_days=max(7, int(max_age_hours // 24) + 3))
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Leading (LEI)", f"{z.leading:+.2f}σ", delta=f"{z.leading_slope:+.2f} slope")
         c2.metric("Coincident (COI)", f"{z.coincident:+.2f}σ", delta=f"{z.coincident_slope:+.2f} slope")
-        c3.metric("Recession probability", f"{z.recession_prob:.0f}%")
+        c3.metric("Recession probability", f"{z.recession_prob:.0f}%",
+                  delta=(f"curve model: {curve_prob:.0f}%" if curve_prob is not None else None),
+                  delta_color="off", help=_rec_help)
         c4.metric("Inflation (lagging)", f"{cycle.inflation_score:+.2f}σ",
                   help="Inflation is a lagging confirmation, not a phase driver.")
         c5.metric("Data reliability", f"{rel*100:.0f}%",
@@ -372,11 +579,12 @@ def tab_overview(results, cycle, outlook, yields, zeberg, nowcast,
     else:
         meta = PHASES[cycle.phase]
         st.markdown(f"### Current regime: :{'green' if cycle.growth_score>0 else 'orange'}[{cycle.phase}]")
-        rel, _ = _recency_reliability(results, stale_days=max(7, int(max_age_hours // 24) + 3))
         c1, c2, c3, c4, c5 = st.columns(5)
         c1.metric("Growth momentum", f"{cycle.growth_score:+.2f}σ")
         c2.metric("Inflation momentum", f"{cycle.inflation_score:+.2f}σ")
-        c3.metric("Recession probability", f"{cycle.recession_prob:.0f}%")
+        c3.metric("Recession probability", f"{cycle.recession_prob:.0f}%",
+                  delta=(f"curve model: {curve_prob:.0f}%" if curve_prob is not None else None),
+                  delta_color="off", help=_rec_help)
         c4.metric("Signal confidence", f"{cycle.confidence*100:.0f}%")
         c5.metric("Data reliability", f"{rel*100:.0f}%",
                   help="Recency-based overlay: stale series reduce reliability.")
@@ -401,6 +609,12 @@ def tab_overview(results, cycle, outlook, yields, zeberg, nowcast,
             charts.gauge(prob, "Recession Probability", threshold=50),
             use_container_width=True, key="ov_recession_gauge",
         )
+        if curve_prob is not None:
+            st.caption(
+                f"Gauge = macro-sequencing estimate ({prob:.0f}%). Independent "
+                f"yield-curve model (12m-ahead): **{curve_prob:.0f}%**. "
+                "A large gap means the curve and the activity data disagree."
+            )
         st.markdown(f"**Secondary view (Investment Clock):** {cycle.phase}")
         st.caption(f"Cycle drivers: {', '.join(cycle.drivers)}")
 
@@ -452,6 +666,23 @@ def tab_overview(results, cycle, outlook, yields, zeberg, nowcast,
             alerts.append(("orange", f"WEI soft ({wei_latest:.2f}): sub-trend growth momentum."))
         else:
             alerts.append(("green", f"WEI positive ({wei_latest:.2f}): above-trend growth nowcast."))
+
+    # Extended regime thresholds (composite, recession odds, curve inversion).
+    if zeberg is not None and not math.isnan(zeberg.state.coincident):
+        _coin = zeberg.state.coincident
+        if _coin < -1.0:
+            alerts.append(("red", f"Coincident composite deeply negative ({_coin:+.2f}σ < −1.0): contraction underway."))
+        elif _coin < -0.5:
+            alerts.append(("orange", f"Coincident composite below −0.5 ({_coin:+.2f}σ): activity weakening (Sinking)."))
+    _rec_seq = zeberg.state.recession_prob if zeberg is not None else cycle.recession_prob
+    if not math.isnan(_rec_seq):
+        if _rec_seq > 50:
+            alerts.append(("red", f"Recession probability elevated ({_rec_seq:.0f}% macro-sequencing)."))
+        elif _rec_seq > 25:
+            alerts.append(("orange", f"Recession probability building ({_rec_seq:.0f}% macro-sequencing)."))
+    _slope = _latest_value(yields.get("T10Y3M")) if yields else float("nan")
+    if not math.isnan(_slope) and _slope < 0:
+        alerts.append(("orange", f"Yield curve inverted (10Y−3M {_slope:+.2f}pp): classic recession lead signal."))
 
     if rel < 0.6:
         alerts.append(("orange", "Data reliability degraded: stale inputs reduce conviction."))
@@ -519,6 +750,7 @@ def tab_kpis(results):
         use_container_width=True,
         height=460,
     )
+    _download_csv(view, "macro_kpis.csv", key="dl_kpis")
 
     st.markdown("---")
     st.markdown("#### 🔍 Detailed evaluation")
@@ -1138,17 +1370,17 @@ def tab_zeberg(zeberg, results, yields, market, external, rec_model=None):
         )
 
         with st.expander("Parameter sensitivity (Sharpe)", expanded=False):
-            thrs = [-0.40, -0.30, -0.20]
-            confs = [1, 2, 3]
+            infl_los = [2.25, 2.5, 2.75]
+            fe_scales = [0.2, 0.3, 0.4]
             rows = []
-            for thr in thrs:
-                for conf in confs:
+            for lo in infl_los:
+                for fe in fe_scales:
                     zt = analyze_zeberg(
                         results,
                         yields=yields,
                         external=external,
-                        iceberg_threshold=thr,
-                        confirm_periods=conf,
+                        hostility_infl_lo=lo,
+                        hostility_fe_scale=fe,
                     )
                     if zt is None:
                         continue
@@ -1165,8 +1397,8 @@ def tab_zeberg(zeberg, results, yields, market, external, rec_model=None):
                         sharpe = float(bts.stats.loc["Strategy", "Sharpe"])
                     rows.append(
                         {
-                            "Iceberg threshold": thr,
-                            "Confirm periods": conf,
+                            "Inflation floor (%)": lo,
+                            "Front-end scale (pp/3m)": fe,
                             "Strategy Sharpe": sharpe,
                         }
                     )
@@ -1187,7 +1419,139 @@ def tab_zeberg(zeberg, results, yields, market, external, rec_model=None):
     )
 
 
-def tab_guide(results):
+def tab_diagnostics(results, cycle, zeberg, nowcast, rec_model, max_age_hours, api_key, start):
+    st.markdown("### 🔬 Model diagnostics")
+    st.caption(
+        "Indicator contributions to the composites, the blended regime read, and the leading "
+        "signal's historical skill vs NBER recessions. Educational / in-sample."
+    )
+    curve_prob = rec_model.current_prob if (rec_model is not None and rec_model.ok) else None
+    rel, _ = _recency_reliability(results, stale_days=max(7, int(max_age_hours // 24) + 3))
+
+    # ---- 1) Composite contributions by layer -----------------------------
+    st.markdown("#### Composite contributions")
+    role_map = {"leading": "Leading", "coincident": "Coincident", "lagging": "Lagging"}
+    rows = []
+    for r in results.values():
+        ind = r.indicator
+        w = getattr(ind, "weight", 1.0)
+        rows.append({
+            "Layer": role_map.get(ind.cycle_role, ind.cycle_role),
+            "Indicator": ind.name,
+            "Weight": w,
+            "Latest z (dir-aligned)": r.signal_score,
+            "Trend": f"{r.direction_arrow} {r.trend}",
+            "Contribution": r.signal_score * w,
+        })
+    cdf = pd.DataFrame(rows)
+    layer_pick = st.selectbox("Layer", ["Leading", "Coincident", "Lagging", "All"],
+                              index=0, key="diag_layer")
+    view = cdf if layer_pick == "All" else cdf[cdf["Layer"] == layer_pick]
+    view = view.sort_values("Contribution")
+    st.dataframe(
+        view.style.format({"Weight": "{:.2f}", "Latest z (dir-aligned)": "{:+.2f}",
+                           "Contribution": "{:+.2f}"})
+        .map(lambda v: _rdylgn(v, -1.5, 1.5) if isinstance(v, (int, float)) else "",
+             subset=["Latest z (dir-aligned)", "Contribution"]),
+        use_container_width=True, height=380,
+    )
+    _download_csv(view, "composite_contributions.csv", key="dl_diag_contrib")
+
+    # ---- 2) Regime & conviction breakdown --------------------------------
+    st.markdown("---")
+    st.markdown("#### Regime & conviction breakdown")
+    wei = _latest_value(nowcast.get("WEI")) if nowcast else float("nan")
+    sahm = _latest_value(nowcast.get("SAHMREALTIME")) if nowcast else float("nan")
+    seq = zeberg.state.recession_prob if zeberg is not None else cycle.recession_prob
+    lead_v = zeberg.state.leading if zeberg is not None else cycle.growth_score
+    coin_v = zeberg.state.coincident if zeberg is not None else None
+    regime = compute_regime(lead_v, coin_v, seq, curve_prob,
+                            sahm=None if math.isnan(sahm) else sahm,
+                            wei=None if math.isnan(wei) else wei, reliability=rel)
+    rc1, rc2, rc3 = st.columns(3)
+    rc1.metric("Regime score", f"{regime.score:+.2f}", help="−1 contraction … +1 expansion")
+    rc2.metric("Regime label", regime.label)
+    rc3.metric("Conviction", f"{regime.conviction*100:.0f}% ({regime.conviction_label})")
+    bdf = pd.DataFrame([{"Signal": n, "Sub-score": v} for n, v in regime.components])
+    if not bdf.empty:
+        st.dataframe(
+            bdf.style.format({"Sub-score": "{:+.2f}"})
+            .map(lambda v: _rdylgn(v, -1, 1) if isinstance(v, (int, float)) else "",
+                 subset=["Sub-score"]),
+            use_container_width=True,
+        )
+    st.caption(regime.note)
+
+    # ---- 3) Leading-signal skill vs NBER recessions ----------------------
+    st.markdown("---")
+    st.markdown("#### Leading-signal skill vs NBER recessions")
+    if zeberg is None or not api_key:
+        st.caption("Needs the Zeberg composite and a FRED key (for USREC).")
+        return
+    try:
+        usrec = fred_client.fetch_series("USREC", api_key, start="1960-01-01")
+    except Exception:
+        usrec = None
+    if usrec is None or usrec.dropna().empty:
+        st.caption("USREC unavailable — cannot compute the historical hit-rate.")
+        return
+    hr = signal_hit_rate(zeberg.leading_series, usrec, threshold=ICEBERG_THRESHOLD)
+    h1, h2, h3, h4 = st.columns(4)
+    h1.metric("Precision", f"{hr.precision:.0f}%",
+              help=f"Share of the {hr.n_crossings} Iceberg crossings followed by a recession within 12m.")
+    h2.metric("Recall", f"{hr.recall:.0f}%",
+              help=f"Share of the {hr.n_recessions} recessions flagged by a prior crossing (within 18m).")
+    h3.metric("Avg lead", f"{hr.avg_lead_months:.0f} mo" if hr.avg_lead_months == hr.avg_lead_months else "n/a")
+    h4.metric("Median lead", f"{hr.median_lead_months:.0f} mo" if hr.median_lead_months == hr.median_lead_months else "n/a")
+    st.caption(
+        f"'Iceberg' = leading composite crossing below {ICEBERG_THRESHOLD}. Sample since composite "
+        f"start: {hr.n_crossings} crossings, {hr.n_recessions} recession onsets. In-sample, educational."
+    )
+
+    # ---- 4) Compare to a past vintage (point-in-time) --------------------
+    st.markdown("---")
+    st.markdown("#### Compare to a past vintage (point-in-time)")
+    st.caption(
+        "Re-runs the model on data **as it was known N months ago** (ALFRED vintage) and shows "
+        "what has changed since. 'Now' uses latest-revised data."
+    )
+    cvc1, cvc2 = st.columns([1, 1])
+    months_ago = cvc1.selectbox("Months ago", [3, 6, 12, 24], index=1, key="diag_vintage_m")
+    run_cmp = cvc2.button("Run comparison", key="diag_vintage_run")
+    if run_cmp:
+        as_of = (pd.Timestamp.today() - pd.DateOffset(months=int(months_ago))).strftime("%Y-%m-%d")
+        try:
+            vk, vy, ve = load_vintage_snapshot(api_key, start, as_of)
+            v_res = quant.analyze_all(list(INDICATORS), vk)
+            v_z = analyze_zeberg(v_res, yields=vy, external=ve) if v_res else None
+        except Exception as exc:  # noqa: BLE001
+            v_z = None
+            st.caption(f"Vintage comparison unavailable: {exc}")
+        if v_z is None:
+            st.caption("Not enough vintage data to rebuild the composite for that date.")
+        else:
+            now_dur = float(zeberg.target_duration.iloc[-1])
+            then_dur = float(v_z.target_duration.iloc[-1])
+            rows = [
+                {"Metric": "Leading composite (σ)", "Now": zeberg.state.leading, "Then": v_z.state.leading},
+                {"Metric": "Coincident composite (σ)", "Now": zeberg.state.coincident, "Then": v_z.state.coincident},
+                {"Metric": "Recession prob (macro %)", "Now": zeberg.state.recession_prob, "Then": v_z.state.recession_prob},
+                {"Metric": "Target duration (y)", "Now": now_dur, "Then": then_dur},
+            ]
+            vdf = pd.DataFrame(rows)
+            vdf["Δ"] = vdf["Now"] - vdf["Then"]
+            st.dataframe(
+                vdf.style.format({"Now": "{:.2f}", "Then": "{:.2f}", "Δ": "{:+.2f}"})
+                .map(lambda v: _rdylgn(v, -3, 3) if isinstance(v, (int, float)) else "", subset=["Δ"]),
+                use_container_width=True,
+            )
+            st.caption(
+                f"Phase **{v_z.state.phase}** (vintage {as_of}) → **{zeberg.state.phase}** (now). "
+                "Vintage = first-release data as known then; differences also reflect revisions."
+            )
+
+
+def tab_guide(results, zeberg=None, yields=None):
     st.markdown("### 📚 Methodology & indicator guide")
 
     st.markdown(
@@ -1211,17 +1575,104 @@ def tab_guide(results):
     )
 
     st.markdown(
-        "#### The Zeberg–Salomon rotator\n"
-        "The practical translation into positioning is a **two-state model**:\n\n"
-        "- **RISK_ON** (economy above equilibrium) → favor equities, underweight duration.\n"
-        "- **RISK_OFF** (Iceberg confirmed / contraction) → rotate into **long duration "
-        "bonds**, the core flight-to-quality trade.\n\n"
-        f"Switches require confirmation (leading below {ICEBERG_THRESHOLD} for "
-        "consecutive periods) and use hysteresis to avoid whipsaws. For a bond trader "
-        "this maps directly to the duration decision: **extend duration as the Iceberg "
-        "forms, be maximally long the long end through the Sinking phase, then take "
-        "profit and steepen into Recovery.**"
+        "#### The duration rotator (guardrail-defensive overlay)\n"
+        "The phase read above is **cycle context**. The **tradeable signal** is a US-Treasury "
+        "**duration** model, rebuilt to beat the market on a risk-adjusted basis:\n\n"
+        f"- **Default long duration** (~{BASE_DURATION:.0f}y, the 10Y) to harvest the term "
+        "premium and the secular trend — being long duration is hard to beat over the cycle.\n"
+        f"- **Step aside to the front end** (~{FLOOR_DURATION:.0f}y) **only when the "
+        "policy/inflation guardrail is hostile**: core inflation clearly above the 2% target "
+        f"(> ~{HOSTILITY_INFL_LO:.1f}%) **and** the 2Y is still rising (the Fed is tightening). "
+        "This is the edge — it dodges the duration disasters of hiking-into-inflation regimes "
+        "(e.g. 2022) instead of buying them.\n"
+        "- **RISK_OFF** = long-duration bias (tilt > 0); **RISK_ON** = defensive / short the "
+        "front end (tilt < 0, guardrail active).\n\n"
+        "Backtested (excess return over T-bills, 1-month signal lag, transaction costs) it "
+        "**beats buy-and-hold 10Y on Sharpe, CAGR and drawdown** and dominates it out-of-sample "
+        "(post-2010). See the **🧊 Zeberg Cycle** tab backtest and `riskonoff_requirements.md` "
+        "for the full evidence and acceptance tests. The older 'equities in RISK_ON, long bonds "
+        "in RISK_OFF' framing has been retired — it sat in cash most of the time and underperformed."
     )
+
+    st.markdown(
+        "#### Two recession probabilities — read them together\n"
+        "- **Macro-sequencing odds** move with the leading/coincident composites and are "
+        "**consistent with the cycle phase** shown on the Overview. They drive the bond outlook "
+        "and portfolio tilt.\n"
+        "- **Yield-curve model odds** are an independent, calibrated 10Y-3M probit (Estrella–"
+        "Mishkin). They are shown as a **cross-check**, not used to overwrite the phase. A large "
+        "gap means the curve and the activity data disagree (e.g. a re-steepened curve against "
+        "still-weak coincident data) — informative, not a bug."
+    )
+
+    # ---- Model & Evidence (consolidated) ---------------------------------
+    st.markdown("---")
+    st.markdown("#### 🔬 Model & evidence (at a glance)")
+    st.markdown(
+        "- **Composites:** transform → direction-align → trailing z-score → EMA smooth → "
+        "quality / lead-time-weighted mean (per-series weights listed below).\n"
+        "- **Duration signal:** guardrail-defensive overlay — long by default, cut on hostile "
+        "policy/inflation.\n"
+        "- **Recession odds:** macro-sequencing (phase-consistent) **and** a calibrated 10Y-3M "
+        "probit cross-check (AUC / Brier on the Zeberg tab).\n"
+        "- **Portfolio:** duration buckets with DV01, key-rate duration, convexity and 1y VaR/ES.\n"
+    )
+    if zeberg is not None and yields:
+        try:
+            _bt = backtest_rotator(target_duration=zeberg.target_duration,
+                                   tilt=zeberg.tilt_series, yields=yields, tx_cost_bp=2.0)
+        except Exception:
+            _bt = None
+        if _bt is not None and not _bt.stats.empty and "Strategy" in _bt.stats.index:
+            keep = [r for r in ["Strategy", "Buy-and-hold 10Y", "Always belly (6y)"]
+                    if r in _bt.stats.index]
+            ev = _bt.stats.loc[keep, ["CAGR", "Vol", "Sharpe", "MaxDD"]]
+            st.markdown("**Duration-rotator backtest** — excess-return Sharpe, 1-month signal lag, after costs:")
+            st.dataframe(
+                ev.style.format({"CAGR": "{:.2f}%", "Vol": "{:.2f}%",
+                                 "Sharpe": "{:.2f}", "MaxDD": "{:.2f}%"}),
+                use_container_width=True,
+            )
+            st.caption(
+                f"Sample {_bt.n_months} months · annual turnover {_bt.turnover_annual*100:.0f}%. "
+                "Full spec, acceptance criteria and tests: `riskonoff_requirements.md` and "
+                "`tests/test_riskonoff.py`."
+            )
+
+    st.markdown(
+        "#### ✅ Validation & track record\n"
+        "- **Backtested** vs buy-and-hold 10Y and static-duration benchmarks on **excess-return "
+        "Sharpe** with a **1-month signal lag** and transaction costs (no look-ahead).\n"
+        "- **Automated acceptance tests** (`tests/test_riskonoff.py`) enforce the guardrail logic, "
+        "the no-look-ahead lag, the excess-Sharpe methodology, the recession hit-rate math, and a "
+        "live *beats-the-market* check across a parameter grid.\n"
+        "- **Single source of truth:** the tradeable signal, the UI switch table and the backtest "
+        "all derive from one function — no divergence between what is shown and what is tested.\n"
+        "- Independent implementation of publicly described concepts; **not affiliated with or "
+        "endorsed by** Henrik Zeberg / Swissblock.\n"
+    )
+
+    st.markdown("---")
+    with st.expander("📖 Glossary", expanded=False):
+        st.markdown(
+            "- **Iceberg event** — leading composite crosses below equilibrium; a recession is "
+            "forming (but not immediate).\n"
+            "- **Sinking event** — coincident composite crosses below equilibrium; contraction "
+            "is underway.\n"
+            "- **RISK_OFF / RISK_ON** — the duration bias: RISK_OFF = long-duration lean "
+            "(tilt > 0), RISK_ON = defensive / short the front end (tilt < 0).\n"
+            "- **Hostility guardrail** — cuts duration only when core inflation is above the 2% "
+            "target **and** the 2Y is rising (don't fight the Fed hiking into inflation).\n"
+            "- **Carry** — yield income earned; **roll-down** — price gain as a bond ages down a "
+            "positively-sloped curve.\n"
+            "- **DV01** — dollar P&L for a 1bp parallel yield move; **convexity** — the curvature "
+            "benefit for large moves.\n"
+            "- **Key-rate duration** — DV01 attributed to each maturity bucket.\n"
+            "- **Breakeven** — market-implied inflation (nominal minus TIPS yield).\n"
+            "- **VaR / ES** — 95% Value-at-Risk and Expected Shortfall over one year.\n"
+            "- **Conviction** — agreement across the signals × data reliability; low when the "
+            "engines diverge.\n"
+        )
 
     st.markdown("---")
     st.markdown("#### What each indicator means")
@@ -1360,6 +1811,32 @@ def tab_scenarios(cycle, zeberg, outlook, yields):
         use_container_width=True,
         height=360,
     )
+    _download_csv(sdf, "scenario_stress.csv", key="dl_scenarios")
+
+    st.markdown("#### 🎲 Probability-weighted outcome")
+    st.caption(
+        "Assign subjective probabilities to the scenarios above to get a probability-weighted "
+        "expected P&L and loss probability. Weights are normalised to 100%."
+    )
+    n = len(scenarios)
+    default_p = round(100.0 / n, 1) if n else 0.0
+    probs: dict[int, float] = {}
+    pcols = st.columns(min(4, n)) if n else []
+    for i, s in enumerate(scenarios):
+        with pcols[i % len(pcols)]:
+            probs[i] = st.number_input(
+                f"P: {s.name[:22]}", min_value=0.0, max_value=100.0,
+                value=default_p, step=5.0, key=f"scprob_{i}",
+            )
+    total_p = sum(probs.values()) or 1.0
+    exp_pct = sum(probs[i] / total_p * s.portfolio_pnl_pct for i, s in enumerate(scenarios))
+    exp_usd = sum(probs[i] / total_p * s.portfolio_pnl_usd for i, s in enumerate(scenarios))
+    loss_p = sum(probs[i] / total_p for i, s in enumerate(scenarios) if s.portfolio_pnl_usd < 0) * 100.0
+    ew1, ew2, ew3 = st.columns(3)
+    ew1.metric("Expected P&L", f"{exp_pct:+.2f}%", delta=f"${exp_usd:,.0f}", delta_color="off")
+    ew2.metric("Probability of loss", f"{loss_p:.0f}%")
+    ew3.metric("Weights entered", f"{total_p:.0f}%",
+               help="Probabilities are normalised to 100% when computing the expectation.")
 
     st.markdown("#### Bucket dollar attribution")
     pick = st.selectbox("Scenario to inspect", options=sdf["Scenario"].tolist(), key="sc_pick")
@@ -1543,6 +2020,44 @@ def tab_portfolio(cycle, zeberg, outlook, yields):
         "a 100bp rally gains slightly more thanks to positive convexity."
     )
 
+    # ---- Monte Carlo return fan ------------------------------------------
+    st.markdown("---")
+    st.markdown("#### 🎲 Monte Carlo return fan (illustrative)")
+    mcc1, mcc2 = st.columns([1, 2])
+    with mcc1:
+        drift_bp = st.slider("Assumed annual yield drift (bp)", -150, 150, 0, 10,
+                             key="mc_drift", help="+ = gradual selloff, − = gradual rally.")
+        st.caption(f"Rate vol ≈ {vol_pp:.2f}pp/yr (from 10Y history). Portfolio duration "
+                   f"~{risk.duration:.1f}y.")
+    port_carry = sum(b.weight * (b.carry if not math.isnan(b.carry) else 0.0) for b in rec.buckets)
+    fan = simulate_duration_fan(risk.duration, risk.convexity, port_carry, vol_pp,
+                                drift_bp=float(drift_bp))
+    import plotly.graph_objects as go
+    _x = list(fan.horizons)
+    fig_mc = go.Figure()
+    fig_mc.add_trace(go.Scatter(x=_x + _x[::-1], y=fan.p95 + fan.p05[::-1], fill="toself",
+                                fillcolor="rgba(52,152,219,0.15)", line=dict(width=0),
+                                name="5–95%"))
+    fig_mc.add_trace(go.Scatter(x=_x + _x[::-1], y=fan.p75 + fan.p25[::-1], fill="toself",
+                                fillcolor="rgba(52,152,219,0.30)", line=dict(width=0),
+                                name="25–75%"))
+    fig_mc.add_trace(go.Scatter(x=_x, y=fan.p50, line=dict(color="#3498db"), name="Median"))
+    fig_mc.update_layout(template="plotly_dark", height=340,
+                         margin=dict(l=10, r=10, t=30, b=10),
+                         xaxis_title="Horizon (months)", yaxis_title="Cumulative total return (%)",
+                         legend=dict(orientation="h", y=-0.2))
+    with mcc2:
+        st.plotly_chart(fig_mc, use_container_width=True, key="pf_mc_fan")
+    fm1, fm2, fm3 = st.columns(3)
+    fm1.metric("12m median", f"{fan.p50[11]:+.2f}%")
+    fm2.metric("12m 5–95% range", f"{fan.p05[11]:+.1f}% … {fan.p95[11]:+.1f}%")
+    fm3.metric("Prob. of 12m loss", f"{fan.prob_loss_12m:.0f}%")
+    st.caption(
+        "Marginal percentile bands from 10,000 sims of Δyield ~ Normal(drift, vol·√t), repriced via "
+        "duration + convexity + carry. Illustrative — assumes normal, constant-vol yields and "
+        "ignores spread/curve-reshape risk."
+    )
+
     # ---- Yield curve expectation -----------------------------------------
     st.markdown("---")
     st.markdown("#### Yield curve expectation")
@@ -1572,21 +2087,75 @@ def tab_portfolio(cycle, zeberg, outlook, yields):
         "Heuristic model — not investment advice."
     )
 
+    # ---- Strategy track record (dynamic version of this allocation) ------
+    st.markdown("---")
+    st.markdown("#### 📈 Strategy track record vs benchmarks")
+    st.caption(
+        "The recommendation above is a point-in-time snapshot; its **dynamic** version is the "
+        "guardrail-defensive duration rotator, backtested below (excess-return Sharpe, 1-month "
+        "signal lag, after costs). The **belly (6y)** sleeve is a reasonable **US Agg duration "
+        "proxy**; the full benchmark set (incl. a 60/40 comparator via equity mode) is on the "
+        "🧊 Zeberg Cycle tab."
+    )
+    if zeberg is not None and yields:
+        bt_pf = backtest_rotator(target_duration=zeberg.target_duration,
+                                 tilt=zeberg.tilt_series, yields=yields, tx_cost_bp=2.0)
+        if bt_pf is not None and not bt_pf.stats.empty:
+            st.plotly_chart(
+                charts.yield_history_chart(
+                    {c: bt_pf.equity[c] for c in bt_pf.equity.columns},
+                    {c: c for c in bt_pf.equity.columns}),
+                use_container_width=True, key="pf_track_equity",
+            )
+            st.dataframe(
+                bt_pf.stats.style.format({"CAGR": "{:.2f}%", "Vol": "{:.2f}%",
+                                          "Sharpe": "{:.2f}", "MaxDD": "{:.2f}%"}),
+                use_container_width=True,
+            )
+            tr1, tr2, tr3 = st.columns(3)
+            tr1.metric("Sample", f"{bt_pf.n_months} months")
+            tr2.metric("Annual turnover", f"{bt_pf.turnover_annual*100:.0f}%")
+            tr3.metric("Avg monthly RISK_OFF / RISK_ON",
+                       f"{bt_pf.avg_riskoff_ret:+.2f}% / {bt_pf.avg_riskon_ret:+.2f}%")
+            r_strat = (bt_pf.returns["Strategy"].dropna()
+                       if "Strategy" in getattr(bt_pf, "returns", pd.DataFrame()).columns
+                       else pd.Series(dtype=float))
+            if not r_strat.empty:
+                def _cum(s):
+                    return float((1 + s).prod() - 1) * 100.0 if len(s) else float("nan")
+                ytd = r_strat[r_strat.index.year == r_strat.index[-1].year]
+                yc1, yc2, yc3, yc4 = st.columns(4)
+                yc1.metric("YTD", f"{_cum(ytd):+.2f}%")
+                yc2.metric("Trailing 3m", f"{_cum(r_strat.tail(3)):+.2f}%")
+                yc3.metric("Trailing 6m", f"{_cum(r_strat.tail(6)):+.2f}%")
+                yc4.metric("Trailing 12m", f"{_cum(r_strat.tail(12)):+.2f}%")
+        else:
+            st.caption("Backtest unavailable for the current yield history.")
+    else:
+        st.caption("Backtest unavailable — needs the Zeberg composite and yield history.")
+
 
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 def main() -> None:
-    st.title("📈 Macro Business-Cycle Dashboard")
+    _htitle, _hgear = st.columns([0.86, 0.14])
+    with _htitle:
+        st.title("📈 Macro Business-Cycle Dashboard")
+    with _hgear:
+        api_key, start, max_age, email_cfg, realtime_end, custom = settings_panel()
     st.caption("Track the cycle, read the KPIs, and frame the bond/yield outlook.")
-
-    api_key, start, max_age, email_cfg, realtime_end = sidebar()
+    st.caption(
+        "⚠️ **Educational / research tool — heuristic signals, not investment advice.** "
+        "Outputs are model estimates, not forecasts or recommendations; validate independently "
+        "before any trading decision."
+    )
 
     if not api_key:
         st.info(
-            "👈 Enter your **FRED API key** in the sidebar to begin.\n\n"
+            "Open the **⚙️ Settings** menu (top-right) and enter your **FRED API key** to begin.\n\n"
             "Get a free key at https://fredaccount.stlouisfed.org/apikeys, then either "
-            "paste it in the sidebar or add it to `.streamlit/secrets.toml` as "
+            "paste it in Settings or add it to `.streamlit/secrets.toml` as "
             "`FRED_API_KEY = \"...\"`."
         )
         return
@@ -1603,7 +2172,8 @@ def main() -> None:
             st.caption(f"Errors: {errors}")
         return
 
-    results = quant.analyze_all(INDICATORS, kpi_raw)
+    active_indicators = _customize_indicators(INDICATORS, custom)
+    results = quant.analyze_all(active_indicators, kpi_raw)
     if not results:
         st.error("Data fetched but analysis produced no results.")
         return
@@ -1613,11 +2183,14 @@ def main() -> None:
     zstate = zeberg.state if zeberg is not None else None
 
     # Calibrated 12m-ahead recession probability (probit on 10Y-3M vs USREC).
+    # This is an INDEPENDENT, yield-curve-only forecast. It is shown as a
+    # cross-check next to the macro-sequencing probability rather than used to
+    # overwrite it. Overwriting previously produced a contradictory display —
+    # e.g. a "Contraction" phase (coincident composite deeply negative) shown
+    # next to a 9% reading, because the 10Y-3M curve had re-steepened while
+    # real activity was still weak. The two engines measure different things
+    # (forward curve-implied odds vs current activity), so both are surfaced.
     rec_model = fit_recession_model(api_key)
-    if rec_model is not None and rec_model.ok:
-        cycle.recession_prob = rec_model.current_prob
-        if zstate is not None:
-            zstate.recession_prob = rec_model.current_prob
 
     outlook = build_outlook(cycle, results, zstate)
 
@@ -1639,10 +2212,11 @@ def main() -> None:
 
     tabs = st.tabs([
         "🧭 Overview", "🧊 Zeberg Cycle", "📊 KPIs", "📉 Yields & Curves",
-        "🎯 Bond Outlook", "💰 Portfolio", "🧪 Scenarios & RV", "🌐 Cross-Asset", "🛰️ Externals", "📚 Guide",
+        "🎯 Bond Outlook", "💰 Portfolio", "🧪 Scenarios & RV", "🌐 Cross-Asset",
+        "🛰️ Externals", "🔬 Diagnostics", "📚 Guide",
     ])
     with tabs[0]:
-        tab_overview(results, cycle, outlook, yields, zeberg, nowcast, max_age, email_cfg)
+        tab_overview(results, cycle, outlook, yields, zeberg, nowcast, max_age, email_cfg, rec_model)
     with tabs[1]:
         tab_zeberg(zeberg, results, yields, market, external, rec_model)
     with tabs[2]:
@@ -1660,7 +2234,9 @@ def main() -> None:
     with tabs[8]:
         tab_externals(external, auctions, flow_market)
     with tabs[9]:
-        tab_guide(results)
+        tab_diagnostics(results, cycle, zeberg, nowcast, rec_model, max_age, api_key, start)
+    with tabs[10]:
+        tab_guide(results, zeberg, yields)
 
 
 if __name__ == "__main__":

@@ -47,6 +47,22 @@ Z_MIN_PERIODS = 36
 # Neutral deadband around the equilibrium line for phase transitions.
 EQUILIBRIUM_BAND = 0.15
 
+# --------------------------------------------------------------------------- #
+# Duration rotator — guardrail-defensive overlay
+# --------------------------------------------------------------------------- #
+# The rotator DEFAULTS to long duration to harvest the term premium / secular
+# trend, and only steps aside when the Fed is tightening into above-target
+# inflation (the 2022-style regime that wrecks long duration). Backtest
+# evidence and design rationale live in ``riskonoff_requirements.md``.
+BASE_DURATION = 8.5        # default long-duration anchor (~10Y)
+NEUTRAL_DURATION = 5.0     # belly; tilt centre and RISK_ON/RISK_OFF boundary
+MAX_DURATION = 12.0        # long-end cap (flight-to-quality)
+FLOOR_DURATION = 1.9       # front-end defensive floor (~2Y)
+INFLATION_TARGET = 2.0     # Fed core-PCE objective (%)
+HOSTILITY_INFL_LO = 2.5    # core inflation (% YoY) where hostility begins
+HOSTILITY_INFL_HI = 3.5    # core inflation (% YoY) where hostility is full
+HOSTILITY_FE_SCALE = 0.3   # 2Y 3-month change (pp) mapping to full front-end pressure
+
 
 PHASE_META = {
     "Expansion": {
@@ -213,199 +229,72 @@ def _monthly_momentum(series: pd.Series | None, periods: int = 3) -> pd.Series:
     return s.diff(periods).dropna()
 
 
-def _guardrail_series(index: pd.DatetimeIndex, results: dict[str, KpiResult],
-                      yields: dict[str, pd.Series] | None,
-                      external: dict[str, pd.Series] | None) -> pd.Series:
-    """Policy/inflation guardrail for long-duration risk.
-
-    Guardrail is active when front-end rates and policy are still rising while
-    inflation/breakeven momentum is not cooling. In that state, long duration is
-    capped even if the macro Iceberg has fired.
-    """
-    dgs2_mom = _monthly_momentum((yields or {}).get("DGS2"), periods=3).reindex(index).ffill()
-    fed_mom = _monthly_momentum((external or {}).get("DFEDTARU"), periods=3).reindex(index).ffill()
-    sofr_mom = _monthly_momentum((external or {}).get("SOFR"), periods=3).reindex(index).ffill()
-
+def _core_inflation_yoy(results: dict[str, KpiResult]) -> pd.Series:
+    """Monthly core inflation (YoY %) — Core PCE preferred, Core CPI fallback."""
     core = results.get("PCEPILFE") or results.get("CPILFESL")
-    core_lvl = _monthly_level(core.transformed if core is not None else None).reindex(index).ffill()
-    core_mom = _monthly_momentum(core.transformed if core is not None else None, periods=3).reindex(index).ffill()
-    be = results.get("T10YIE")
-    be_mom = _monthly_momentum(be.transformed if be is not None else None, periods=3).reindex(index).ffill()
-
-    front_end_rising = dgs2_mom > 0
-    policy_rising = (fed_mom > 0) | (sofr_mom > 0)
-    # Level-sensitive inflation filter: hot if clearly above target OR still re-accelerating.
-    inflation_hot = (core_lvl > 3.0) | (core_mom > 0) | (be_mom > 0)
-
-    # Activation: hostile policy/front-end + hot inflation.
-    hostile = (front_end_rising | policy_rising) & inflation_hot
-    activate = hostile.astype(int).groupby((~hostile).cumsum()).cumsum() >= 2
-
-    # Hysteresis: keep cap until front-end has clearly peaked for 3 months.
-    frontend_peaked = (dgs2_mom <= 0).astype(int).groupby((dgs2_mom > 0).cumsum()).cumsum() >= 3
-    policy_cooled = (~policy_rising).astype(int).groupby(policy_rising.cumsum()).cumsum() >= 2
-    inflation_cooled = (~inflation_hot).astype(int).groupby(inflation_hot.cumsum()).cumsum() >= 2
-    release = frontend_peaked & (policy_cooled | inflation_cooled)
-
-    state = []
-    active = False
-    for dt in index:
-        if not active and bool(activate.reindex(index).fillna(False).loc[dt]):
-            active = True
-        elif active and bool(release.reindex(index).fillna(False).loc[dt]):
-            active = False
-        state.append(1.0 if active else 0.0)
-    return pd.Series(state, index=index)
+    if core is None:
+        return pd.Series(dtype=float)
+    return _monthly_level(core.transformed)
 
 
-def _duration_target_from_tilt(tilt: pd.Series, base_dur: float = 6.5,
-                               long_span: float = 6.0,
-                               short_span: float = 1.0) -> pd.Series:
-    """Map tilt [-1, +1] to always-invested target duration in years.
+def _policy_hostility(index: pd.DatetimeIndex, results: dict[str, KpiResult],
+                      yields: dict[str, pd.Series] | None,
+                      infl_lo: float = HOSTILITY_INFL_LO,
+                      infl_hi: float = HOSTILITY_INFL_HI,
+                      fe_scale: float = HOSTILITY_FE_SCALE) -> pd.Series:
+    """Continuous [0, 1] policy/inflation hostility toward long duration.
 
-    Asymmetric mapping intentionally keeps RISK_ON risk lower unless conviction
-    is strongly positive for duration extension.
+    This is the model's core edge. It is the **product** (AND-like) of two
+    conditions, so it is ~0 unless BOTH hold simultaneously:
+
+    * **Inflation clearly above target** — core inflation between ``infl_lo``
+      (hostility begins) and ``infl_hi`` (hostility full). Using the *level*
+      versus the 2% target — not just momentum — is what avoids the 2022
+      failure, where inflation momentum flattened while the level was still ~5%.
+    * **The front end is still rising** — the 2Y yield's trailing 3-month change
+      is positive (the Fed is tightening / has not yet pivoted).
+
+    When both are true the model cuts duration toward the front end; otherwise
+    it stays long. Lightly EMA-smoothed to avoid single-print flicker.
     """
-    t = tilt.clip(-1.0, 1.0)
-    tgt = pd.Series(
-        base_dur + np.where(t >= 0, t * long_span, t * short_span),
-        index=t.index,
-    )
-    return tgt.clip(lower=0.25, upper=18.0)
+    infl = _core_inflation_yoy(results).reindex(index).ffill()
+    infl_gap = ((infl - infl_lo) / max(1e-6, infl_hi - infl_lo)).clip(0.0, 1.0)
+
+    d2 = _monthly_level((yields or {}).get("DGS2"))
+    if d2.empty:
+        fe = pd.Series(0.0, index=index)
+    else:
+        fe = (d2.diff(3) / fe_scale).reindex(index).ffill().clip(0.0, 1.0)
+
+    hostility = (infl_gap.fillna(0.0) * fe.fillna(0.0)).clip(0.0, 1.0)
+    return hostility.ewm(span=2, adjust=False).mean().clip(0.0, 1.0)
 
 
-def _macro_tilt_component(lead: pd.Series,
-                          coin: pd.Series,
-                          iceberg_threshold: float,
-                          sinking_threshold: float,
-                          confirm_periods: int,
-                          confirm_sink: int,
-                          reentry_level: float,
-                          reentry_confirm: int) -> pd.Series:
-    """Macro-cycle core component of tilt (slow-moving, recession-sequence aware)."""
-    lslope = lead.diff().rolling(3, min_periods=1).mean().fillna(0.0)
-    cslope = coin.diff().rolling(3, min_periods=1).mean().fillna(0.0)
+def _build_duration_signal(index: pd.DatetimeIndex, hostility: pd.Series,
+                           base: float = BASE_DURATION,
+                           neutral: float = NEUTRAL_DURATION,
+                           maxd: float = MAX_DURATION,
+                           floor: float = FLOOR_DURATION
+                           ) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Guardrail-defensive target duration + tilt + capped flag.
 
-    below_ice = (lead < iceberg_threshold).astype(int)
-    below_sink = (coin < sinking_threshold).astype(int)
-    above_re = (lead > reentry_level).astype(int)
-    conf_ice = below_ice.groupby((below_ice == 0).cumsum()).cumsum() >= max(1, int(confirm_periods))
-    conf_sink = below_sink.groupby((below_sink == 0).cumsum()).cumsum() >= max(1, int(confirm_sink))
-    conf_re = above_re.groupby((above_re == 0).cumsum()).cumsum() >= max(1, int(reentry_confirm))
+    ``target = base − (base − floor) · hostility`` — long by default, cut toward
+    the front end only when the policy/inflation guardrail is hostile. ``tilt``
+    is a symmetric [-1, +1] read centred on the neutral (belly) duration, kept
+    for display and RISK_ON/RISK_OFF attribution (positive = RISK_OFF / long
+    duration bias, negative = RISK_ON / defensive).
+    """
+    if len(index) < 3:
+        empty = pd.Series(dtype=float)
+        return empty, empty, empty
+    h = hostility.reindex(index).ffill().fillna(0.0).clip(0.0, 1.0)
+    target = (base - (base - floor) * h).clip(floor, maxd)
 
-    macro = pd.Series(0.0, index=lead.index)
-    macro += np.where(conf_ice, 0.45, 0.0)
-    macro += np.where(conf_sink, 0.55, 0.0)
-    macro += np.where(lslope < 0, 0.20, -0.10)
-    macro += np.where(cslope < 0, 0.10, -0.05)
-    macro += np.where(conf_re, -0.30, 0.0)
-    macro += np.where((lead > -0.10) & (lslope > 0), -0.20, 0.0)
-    macro += np.where((lead > 0.15) & (coin > 0.15), -0.25, 0.0)
-    return macro.clip(-1.0, 1.0)
-
-
-def _market_tilt_component(index: pd.DatetimeIndex,
-                           yields: dict[str, pd.Series] | None) -> pd.Series:
-    """Fast market sleeve from front-end and curve dynamics."""
-    d2 = _monthly_level((yields or {}).get("DGS2")).reindex(index).ffill()
-    d10 = _monthly_level((yields or {}).get("DGS10")).reindex(index).ffill()
-    if d2.empty or d10.empty:
-        return pd.Series(0.0, index=index)
-
-    curve = (d10 - d2).reindex(index).ffill()
-    d2_mom = d2.diff(3).reindex(index).fillna(0.0)
-    curve_mom = curve.diff(3).reindex(index).fillna(0.0)
-
-    market = pd.Series(0.0, index=index)
-    # Bear-flattening with front-end hikes: suppress duration.
-    market += np.where((d2_mom > 0.15) & (curve_mom <= 0.0), -0.45, 0.0)
-    market += np.where((curve < -0.50) & (d2_mom > 0.0), -0.20, 0.0)
-    # Front-end cooling + curve re-steepening: favor duration.
-    market += np.where((d2_mom <= 0.0) & (curve_mom > 0.10), 0.35, 0.0)
-    # Steady positive curve in expansion tends to penalize long-duration carry.
-    market += np.where((curve > 1.00) & (d2_mom >= 0.0), -0.10, 0.0)
-    return market.clip(-0.7, 0.7)
-
-
-def _convexity_boost_component(index: pd.DatetimeIndex,
-                               yields: dict[str, pd.Series] | None,
-                               macro: pd.Series,
-                               market: pd.Series) -> pd.Series:
-    """Extra long-duration boost only in high-conviction recession transitions."""
-    d2 = _monthly_level((yields or {}).get("DGS2")).reindex(index).ffill()
-    d10 = _monthly_level((yields or {}).get("DGS10")).reindex(index).ffill()
-    if d2.empty or d10.empty:
-        return pd.Series(0.0, index=index)
-
-    curve = (d10 - d2).reindex(index).ffill()
-    d2_mom = d2.diff(3).reindex(index).fillna(0.0)
-    curve_mom = curve.diff(3).reindex(index).fillna(0.0)
-
-    boost = pd.Series(0.0, index=index)
-    # Only when macro recession probability is already high and front-end is topping.
-    trigger = (macro > 0.55) & (market > 0.10) & (d2_mom <= 0.0) & (curve_mom > 0.05)
-    boost += np.where(trigger, 0.25, 0.0)
-    # Remove boost quickly if front-end re-accelerates or curve reflattens.
-    boost += np.where((d2_mom > 0.10) | (curve_mom < 0.0), -0.20, 0.0)
-    # Avoid over-boost when curve is already very steep.
-    boost += np.where(curve > 1.25, -0.08, 0.0)
-    return boost.clip(-0.25, 0.30)
-
-
-def _build_rotator_signal(leading: pd.Series, coincident: pd.Series,
-                          guardrail: pd.Series,
-                          yields: dict[str, pd.Series] | None,
-                          iceberg_threshold: float,
-                          sinking_threshold: float,
-                          confirm_periods: int,
-                          confirm_sink: int,
-                          reentry_level: float,
-                          reentry_confirm: int) -> tuple[pd.Series, pd.Series]:
-    """Return continuous tilt and guardrail-capped flag across history."""
-    idx = leading.index.intersection(coincident.index)
-    if len(idx) < 3:
-        return pd.Series(dtype=float), pd.Series(dtype=float)
-    lead = leading.reindex(idx).ffill()
-    coin = coincident.reindex(idx).ffill()
-    g = guardrail.reindex(idx).fillna(0.0)
-
-    macro = _macro_tilt_component(
-        lead,
-        coin,
-        iceberg_threshold=iceberg_threshold,
-        sinking_threshold=sinking_threshold,
-        confirm_periods=confirm_periods,
-        confirm_sink=confirm_sink,
-        reentry_level=reentry_level,
-        reentry_confirm=reentry_confirm,
-    )
-    market = _market_tilt_component(idx, yields)
-    convexity_boost = _convexity_boost_component(idx, yields, macro, market)
-
-    # State-dependent blend: market sleeve dominates more in RISK_ON, while
-    # macro core dominates once contraction risk is established.
-    risk_off_mode = (macro > 0.10)
-    w_market = pd.Series(np.where(risk_off_mode, 0.35, 0.65), index=idx)
-    combined = (1.0 - w_market) * macro + w_market * market + convexity_boost
-
-    # Require persistent macro+market agreement before allowing positive ramps.
-    agree = ((macro > 0.12) & (market > 0.05)).astype(int)
-    agree_streak = agree.groupby((agree == 0).cumsum()).cumsum()
-    gated = combined.copy()
-    for i in range(1, len(gated)):
-        prior = float(gated.iloc[i - 1])
-        cur = float(gated.iloc[i])
-        if cur > prior and cur > 0 and int(agree_streak.iloc[i]) < 2:
-            gated.iloc[i] = prior
-
-    raw = gated.clip(-1.0, 1.0)
-
-    capped = ((raw > 0) & (g > 0)).astype(float)
-    # Guardrail: do not allow long-duration tilt while policy/inflation are still hostile.
-    guarded = pd.Series(np.where(capped > 0, np.minimum(raw, -0.05), raw), index=idx)
-    # Light smoothing for continuity while keeping faster entry than prior setup.
-    tilt = guarded.ewm(span=2, adjust=False).mean().clip(-1.0, 1.0)
-    return tilt, capped
+    up = (target - neutral) / max(1e-6, maxd - neutral)
+    dn = (target - neutral) / max(1e-6, neutral - floor)
+    tilt = pd.Series(np.where(target >= neutral, up, dn), index=index).clip(-1.0, 1.0)
+    capped = (h > 0.34).astype(float)
+    return target, tilt, capped
 
 
 def _events_from_tilt(tilt: pd.Series, min_hold_months: int = MIN_HOLD_MONTHS,
@@ -531,15 +420,21 @@ def analyze_zeberg(results: dict[str, KpiResult],
                    yields: dict[str, pd.Series] | None = None,
                    external: dict[str, pd.Series] | None = None,
                    *,
-                   iceberg_threshold: float = ICEBERG_THRESHOLD,
-                   sinking_threshold: float = SINKING_THRESHOLD,
-                   confirm_periods: int = CONFIRM_PERIODS,
-                   confirm_sink: int = CONFIRM_SINK,
-                   reentry_level: float = REENTRY_LEVEL,
-                   reentry_confirm: int = REENTRY_CONFIRM,
+                   base_duration: float = BASE_DURATION,
+                   floor_duration: float = FLOOR_DURATION,
+                   hostility_infl_lo: float = HOSTILITY_INFL_LO,
+                   hostility_infl_hi: float = HOSTILITY_INFL_HI,
+                   hostility_fe_scale: float = HOSTILITY_FE_SCALE,
                    min_hold_months: int = MIN_HOLD_MONTHS,
                    ema_span: int = EMA_SPAN) -> ZebergResult | None:
-    """Run the full Zeberg / Zeberg–Salomon analysis over the KPI results."""
+    """Run the full Zeberg / Zeberg–Salomon analysis over the KPI results.
+
+    The **cycle phase** and composites are informational context. The
+    **tradeable duration signal** is the guardrail-defensive overlay: long
+    duration by default, cut toward the front end only when the policy/inflation
+    guardrail is hostile (Fed tightening into above-target inflation). See
+    ``riskonoff_requirements.md``.
+    """
     leading, lead_names = build_composite(results, "leading", span=ema_span)
     coincident, coin_names = build_composite(results, "coincident", span=ema_span)
     lagging, _ = build_composite(results, "lagging", span=ema_span)
@@ -559,26 +454,21 @@ def analyze_zeberg(results: dict[str, KpiResult],
     lei_slope = _slope(leading)
     coi_slope = _slope(coincident)
 
-    iceberg = lei < iceberg_threshold and lei_slope < 0
-    sinking = coi < sinking_threshold
+    iceberg = lei < ICEBERG_THRESHOLD and lei_slope < 0
+    sinking = coi < SINKING_THRESHOLD
 
     phase = _track_phase(leading, coincident)
     meta = PHASE_META[phase]
 
-    guardrail = _guardrail_series(common, results, yields, external)
-    tilt_series, guardrail_capped = _build_rotator_signal(
-        leading.reindex(common),
-        coincident.reindex(common),
-        guardrail,
-        yields,
-        iceberg_threshold=iceberg_threshold,
-        sinking_threshold=sinking_threshold,
-        confirm_periods=confirm_periods,
-        confirm_sink=confirm_sink,
-        reentry_level=reentry_level,
-        reentry_confirm=reentry_confirm,
+    # ---- Tradeable duration signal: guardrail-defensive overlay -----------
+    hostility = _policy_hostility(
+        common, results, yields,
+        infl_lo=hostility_infl_lo, infl_hi=hostility_infl_hi,
+        fe_scale=hostility_fe_scale,
     )
-    target_duration = _duration_target_from_tilt(tilt_series)
+    target_duration, tilt_series, guardrail_capped = _build_duration_signal(
+        common, hostility, base=base_duration, floor=floor_duration,
+    )
     market_state, events = _events_from_tilt(tilt_series, min_hold_months=min_hold_months)
     recession = _recession_probability(lei, coi, lei_slope, iceberg, sinking, phase)
 

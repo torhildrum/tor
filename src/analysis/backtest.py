@@ -78,13 +78,20 @@ def _node_returns(curve: pd.DataFrame) -> pd.DataFrame:
     return out.dropna(how="all")
 
 
-def _interpolate_target_return(node_ret: pd.DataFrame, target_duration: pd.Series) -> pd.Series:
-    """Interpolate node returns to a target duration each month."""
+def _interpolate_target_return(node_ret: pd.DataFrame, target_duration: pd.Series,
+                               lag: int = 1) -> pd.Series:
+    """Interpolate node returns to a target duration each month.
+
+    The target-duration signal is **lagged by ``lag`` month(s)** so the duration
+    held during month *t* is decided from information available at the end of
+    month *t-1* (removes look-ahead). Benchmarks pass a constant series, for
+    which the lag is a harmless no-op.
+    """
     idx = node_ret.index.intersection(target_duration.index)
     if len(idx) == 0:
         return pd.Series(dtype=float)
     nr = node_ret.reindex(idx)
-    td = target_duration.reindex(idx).ffill().clip(0.25, 18.0)
+    td = target_duration.reindex(idx).ffill().shift(lag).clip(0.25, 18.0)
     dur_nodes = np.array([_DUR_MAP.get(float(t), 0.0) for t in nr.columns], dtype=float)
     order = np.argsort(dur_nodes)
     d_sorted = dur_nodes[order]
@@ -150,7 +157,10 @@ def _trade_log(target_duration: pd.Series, ret: pd.Series,
     return pd.DataFrame(rows)
 
 
-def _stats(ret: pd.Series) -> dict:
+def _stats(ret: pd.Series, rf: pd.Series | None = None) -> dict:
+    """Return CAGR, Vol, Sharpe, MaxDD. Sharpe is on **excess** return over the
+    risk-free bill (``rf`` monthly), so low-duration/cash sleeves are not
+    flattered by simply earning the bill."""
     r = ret.dropna()
     if len(r) < 12:
         return {"CAGR": np.nan, "Vol": np.nan, "Sharpe": np.nan, "MaxDD": np.nan}
@@ -158,13 +168,16 @@ def _stats(ret: pd.Series) -> dict:
     years = len(r) / 12.0
     cagr = equity.iloc[-1] ** (1 / years) - 1
     vol = r.std() * np.sqrt(12)
-    sharpe = (r.mean() * 12) / vol if vol else np.nan
+    excess = r if rf is None else (r - rf.reindex(r.index).fillna(0.0))
+    ex_vol = excess.std() * np.sqrt(12)
+    sharpe = (excess.mean() * 12) / ex_vol if ex_vol else np.nan
     dd = float((equity / equity.cummax() - 1).min())
     return {"CAGR": cagr * 100, "Vol": vol * 100, "Sharpe": sharpe, "MaxDD": dd * 100}
 
 
 def _split_stats(returns: pd.DataFrame,
-                 split_date: str = "2010-01-01") -> pd.DataFrame:
+                 split_date: str = "2010-01-01",
+                 rf: pd.Series | None = None) -> pd.DataFrame:
     """Compute in-sample vs out-of-sample stats per sleeve."""
     if returns.empty:
         return pd.DataFrame()
@@ -174,8 +187,8 @@ def _split_stats(returns: pd.DataFrame,
         s = returns[col].dropna()
         pre = s[s.index < split]
         post = s[s.index >= split]
-        pre_stats = _stats(pre)
-        post_stats = _stats(post)
+        pre_stats = _stats(pre, rf)
+        post_stats = _stats(post, rf)
         rows.append(
             {
                 "Sleeve": col,
@@ -245,8 +258,15 @@ def backtest_rotator(target_duration: pd.Series,
 
     ret_table = pd.concat(pieces, axis=1).dropna(how="all")
     equity = (1.0 + ret_table.fillna(0.0)).cumprod()
-    stats = pd.DataFrame({col: _stats(ret_table[col]) for col in ret_table.columns}).T
-    split_stats = _split_stats(ret_table)
+
+    # Risk-free (3M T-bill) monthly series for excess-return Sharpe.
+    bill = yields.get("DGS3MO")
+    rf = ((bill.resample("ME").last() / 100.0 / 12.0).reindex(ret_table.index).ffill()
+          if bill is not None and not bill.dropna().empty
+          else pd.Series(0.0, index=ret_table.index))
+
+    stats = pd.DataFrame({col: _stats(ret_table[col], rf) for col in ret_table.columns}).T
+    split_stats = _split_stats(ret_table, rf=rf)
 
     t = tilt.reindex(strat_ret.index).ffill()
     off = strat_ret[t > 0]

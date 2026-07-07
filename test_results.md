@@ -206,3 +206,35 @@ Three re-tested items use pragmatic **FRED/Treasury-based proxies** rather than
 paid vendor feeds (imp #1 curve-implied path vs SOFR-futures strips; imp #2 FRED
 flow proxies vs raw CFTC COT; imp #3 `tail` absent from the free API) — each
 delivers the decision-relevant signal the recommendation intended.
+
+---
+
+## Risk-On/Risk-Off Expansion — 2026-07-07
+
+Expanded the acceptance suite from 8 to 10 tests and re-ran end-to-end:
+
+- Command: `py tests\test_riskonoff.py`
+- Result: **10/10 passing**
+
+### Added evidence
+
+1. **Out-of-sample robustness gate in TC8**
+   - Post-2010 Sharpe: Strategy **0.45** vs Buy-and-hold 10Y **0.28**.
+   - Parameter-grid persistence (`hostility_infl_lo` × `hostility_fe_scale`):
+     - Full-sample Sharpe wins: **9/9**
+     - MaxDD wins: **9/9**
+     - Post-2010 Sharpe wins: **9/9**
+
+2. **TC9 (abrupt inflation re-acceleration + tightening shock)**
+   - Pre-shock target duration: **8.50y**
+   - After 3 months: **4.88y**
+   - Post-shock trough: **1.90y**
+   - Interpretation: guardrail de-risks quickly toward the front end when the
+     hostile regime appears.
+
+3. **TC10 (fast disinflation + front-end pivot symmetry)**
+   - Early hostile-regime minimum: **3.13y**
+   - Last 4-month average after pivot: **8.50y**
+   - Final target duration: **8.50y**
+   - Interpretation: the model re-extends back to long-duration baseline and
+     does not remain stuck defensive after pivot/disinflation.
