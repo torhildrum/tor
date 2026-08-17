@@ -204,23 +204,49 @@ def _rdylgn(val, vmin: float = -2.5, vmax: float = 2.5) -> str:
 
 
 def _recency_reliability(results: dict, stale_days: int = 14) -> tuple[float, pd.DataFrame]:
-    """Return reliability score (0-1) and per-series recency table."""
+    """Return reliability score (0-1) and per-series freshness table.
+
+    Reliability is based on *source refresh recency* (cache last_fetched), not
+    macro observation dates, because many series are inherently monthly or
+    quarterly and would look stale even when freshly synced.
+    """
     now = pd.Timestamp.utcnow().tz_localize(None)
     rows = []
     ages = []
+
+    def _ts_to_utc_naive(ts_like) -> pd.Timestamp | pd.NaT:
+        ts = pd.to_datetime(ts_like, errors="coerce", utc=True)
+        if pd.isna(ts):
+            return pd.NaT
+        return ts.tz_localize(None)
+
     for res in results.values():
-        s = res.transformed
-        if s is None or s.dropna().empty:
-            age = float(stale_days * 3)
-            asof = pd.NaT
+        sid = res.indicator.series_id
+        meta = store.get_latest_meta(sid)
+        fetched = _ts_to_utc_naive(meta.get("last_fetched") if meta else None)
+
+        if not pd.isna(fetched):
+            age = float(max(0.0, (now - fetched).total_seconds() / 86400.0))
+            stamp = fetched
+            basis = "Source refresh"
         else:
-            asof = pd.to_datetime(s.dropna().index[-1]).tz_localize(None)
-            age = float(max(0, (now - asof).days))
+            # Fallback for edge cases where cache metadata is unavailable.
+            s = res.transformed
+            if s is None or s.dropna().empty:
+                age = float(stale_days * 3)
+                stamp = pd.NaT
+                basis = "Missing data"
+            else:
+                stamp = _ts_to_utc_naive(s.dropna().index[-1])
+                age = float(max(0.0, (now - stamp).total_seconds() / 86400.0))
+                basis = "Observation date"
+
         ages.append(age)
         rows.append({
             "Series": res.indicator.name,
-            "As-of": asof.date() if not pd.isna(asof) else pd.NaT,
+            "As-of": stamp.date() if not pd.isna(stamp) else pd.NaT,
             "Age (days)": age,
+            "Basis": basis,
         })
 
     if not ages:
@@ -378,9 +404,9 @@ def _briefing_markdown(zeberg, cycle, outlook, regime, curve_prob, rel) -> str:
 # Settings (gear popover — no persistent sidebar)
 # --------------------------------------------------------------------------- #
 def settings_panel() -> tuple[str | None, str, float, dict, str | None, dict]:
-    """Render all configuration inside a ⚙️ gear popover/overlay (not a sidebar)."""
+    """FRED key, cache controls, and advanced options (collapsed)."""
     _pop = getattr(st, "popover", None)
-    container = (_pop("⚙️ Settings", use_container_width=False)
+    container = (_pop("⚙️", use_container_width=False)
                  if _pop else st.expander("⚙️ Settings", expanded=False))
     with container:
         stored = fred_client.resolve_api_key()
@@ -397,19 +423,13 @@ def settings_panel() -> tuple[str | None, str, float, dict, str | None, dict]:
 
         start_year = st.slider("History start year", 1980, datetime.now().year - 2, 1995)
         start = f"{start_year}-01-01"
-        max_age = st.slider(
-            "Data freshness window (hours)", 1, 168, 12,
-            help="Cached data younger than this is reused; older data is refetched from source.",
-        )
+        max_age = st.slider("Data freshness (hours)", 1, 168, 12)
 
-        st.markdown("**Data cache**")
         c1, c2 = st.columns(2)
-        if c1.button("↻ Refresh stale", use_container_width=True,
-                     help="Re-check freshness and fetch only outdated series."):
+        if c1.button("↻ Refresh stale", use_container_width=True):
             st.cache_data.clear()
             st.rerun()
-        if c2.button("⟲ Force refetch", use_container_width=True,
-                     help="Clear the local store and pull everything fresh."):
+        if c2.button("⟲ Force refetch", use_container_width=True):
             store.clear()
             st.cache_data.clear()
             st.rerun()
@@ -417,76 +437,61 @@ def settings_panel() -> tuple[str | None, str, float, dict, str | None, dict]:
         if info["series"]:
             last = info["last_fetched"]
             last_txt = last[:16].replace("T", " ") if last else "—"
-            st.caption(f"🗄️ {info['series']} series · {info['observations']:,} points · "
-                       f"last {last_txt} UTC")
+            st.caption(f"{info['series']} series · {info['observations']:,} pts · {last_txt} UTC")
         else:
-            st.caption("🗄️ Local store empty — first load will fetch from source.")
+            st.caption("Local store empty.")
 
-        st.markdown("---")
-        st.markdown("**🕰️ Historical vintage (ALFRED)**")
-        use_vintage = st.checkbox(
-            "Use point-in-time vintage snapshot", value=False,
-            help="When enabled, FRED requests include realtime_start/end to avoid revised-history bias.",
-        )
-        vintage_date = st.date_input(
-            "Vintage as-of date", value=datetime.utcnow().date(), disabled=not use_vintage,
-        )
-        realtime_end = vintage_date.strftime("%Y-%m-%d") if use_vintage else None
+        with st.expander("Advanced", expanded=False):
+            st.markdown("**Vintage (ALFRED)**")
+            use_vintage = st.checkbox("Point-in-time vintage", value=False)
+            vintage_date = st.date_input("As-of date", value=datetime.utcnow().date(),
+                                         disabled=not use_vintage)
+            realtime_end = vintage_date.strftime("%Y-%m-%d") if use_vintage else None
 
-        st.markdown("---")
-        st.markdown("**🎛️ Customize composites**")
-        st.caption("Emphasize layers or drop noisy series (affects composites, cycle & duration signal).")
-        lead_w = st.slider("Leading weight ×", 0.0, 2.0, 1.0, 0.1, key="cust_lead")
-        coin_w = st.slider("Coincident weight ×", 0.0, 2.0, 1.0, 0.1, key="cust_coin")
-        lag_w = st.slider("Lagging weight ×", 0.0, 2.0, 1.0, 0.1, key="cust_lag")
-        excluded = st.multiselect(
-            "Exclude indicators", options=[i.name for i in INDICATORS],
-            default=[], key="cust_excl",
-        )
-        if excluded or (lead_w, coin_w, lag_w) != (1.0, 1.0, 1.0):
-            st.caption(f"⚙️ {len(excluded)} excluded · layer × "
-                       f"L{lead_w:.1f}/C{coin_w:.1f}/Lg{lag_w:.1f} — custom view active.")
-        custom = {
-            "layer_mult": {"leading": lead_w, "coincident": coin_w, "lagging": lag_w},
-            "excluded": set(excluded),
-        }
+            st.markdown("**Composite weights**")
+            lead_w = st.slider("Leading ×", 0.0, 2.0, 1.0, 0.1, key="cust_lead")
+            coin_w = st.slider("Coincident ×", 0.0, 2.0, 1.0, 0.1, key="cust_coin")
+            lag_w = st.slider("Lagging ×", 0.0, 2.0, 1.0, 0.1, key="cust_lag")
+            excluded = st.multiselect("Exclude indicators",
+                                      options=[i.name for i in INDICATORS],
+                                      default=[], key="cust_excl")
+            if excluded or (lead_w, coin_w, lag_w) != (1.0, 1.0, 1.0):
+                st.caption(f"{len(excluded)} excluded · L{lead_w:.1f}/C{coin_w:.1f}/Lg{lag_w:.1f}")
+            custom = {
+                "layer_mult": {"leading": lead_w, "coincident": coin_w, "lagging": lag_w},
+                "excluded": set(excluded),
+            }
 
-        st.markdown("---")
-        st.markdown("**📧 Email notifications**")
-        secret_email = st.secrets.get("EMAIL", {}) if hasattr(st, "secrets") else {}
-        email_enabled = st.checkbox(
-            "Enable email alerts", value=bool(secret_email.get("enabled", False)),
-            help="Sends an email when high-severity (red) nowcast alerts are triggered.",
-        )
-        smtp_host = st.text_input("SMTP host", value=str(secret_email.get("smtp_host", "")),
-                                  placeholder="smtp.gmail.com")
-        smtp_port = st.number_input("SMTP port", min_value=1, max_value=65535,
-                                    value=int(secret_email.get("smtp_port", 587)), step=1)
-        use_tls = st.checkbox("Use STARTTLS", value=bool(secret_email.get("use_tls", True)))
-        use_ssl = st.checkbox("Use SSL", value=bool(secret_email.get("use_ssl", False)))
-        username = st.text_input("SMTP username", value=str(secret_email.get("username", "")))
-        password_input = st.text_input("SMTP password", value="", type="password")
-        from_email = st.text_input("From email", value=str(secret_email.get("from_email", "")))
-        to_email = st.text_input("Recipient email", value=str(secret_email.get("to_email", "")))
-        cooldown_min = st.slider(
-            "Email cooldown (minutes)", min_value=15, max_value=1440,
-            value=int(secret_email.get("cooldown_min", 240)), step=15,
-            help="Minimum wait before repeating the same high-severity alert email.",
-        )
-        email_cfg = {
-            "enabled": email_enabled,
-            "smtp_host": smtp_host,
-            "smtp_port": int(smtp_port),
-            "use_tls": use_tls,
-            "use_ssl": use_ssl,
-            "username": username,
-            "password": password_input or str(secret_email.get("password", "")),
-            "from_email": from_email,
-            "to_email": to_email,
-            "cooldown_min": int(cooldown_min),
-        }
-
-        st.caption("Data: FRED (macro & yields), yfinance (cross-asset). Educational — not advice.")
+            st.markdown("**Email alerts**")
+            secret_email = st.secrets.get("EMAIL", {}) if hasattr(st, "secrets") else {}
+            email_enabled = st.checkbox("Enable alerts",
+                                        value=bool(secret_email.get("enabled", False)))
+            if email_enabled:
+                smtp_host = st.text_input("SMTP host",
+                                          value=str(secret_email.get("smtp_host", "")),
+                                          placeholder="smtp.gmail.com")
+                smtp_port = st.number_input("SMTP port", min_value=1, max_value=65535,
+                                            value=int(secret_email.get("smtp_port", 587)), step=1)
+                use_tls = st.checkbox("STARTTLS", value=bool(secret_email.get("use_tls", True)))
+                use_ssl = st.checkbox("SSL", value=bool(secret_email.get("use_ssl", False)))
+                username = st.text_input("Username", value=str(secret_email.get("username", "")))
+                password_input = st.text_input("Password", value="", type="password")
+                from_email = st.text_input("From", value=str(secret_email.get("from_email", "")))
+                to_email = st.text_input("To", value=str(secret_email.get("to_email", "")))
+                cooldown_min = st.slider("Cooldown (min)", 15, 1440,
+                                         int(secret_email.get("cooldown_min", 240)), 15)
+            else:
+                smtp_host, smtp_port, use_tls, use_ssl = "", 587, True, False
+                username, password_input, from_email, to_email, cooldown_min = "", "", "", "", 240
+            email_cfg = {
+                "enabled": email_enabled,
+                "smtp_host": smtp_host, "smtp_port": int(smtp_port),
+                "use_tls": use_tls, "use_ssl": use_ssl,
+                "username": username,
+                "password": password_input or str(secret_email.get("password", "")),
+                "from_email": from_email, "to_email": to_email,
+                "cooldown_min": int(cooldown_min),
+            }
 
     return api_key, start, float(max_age), email_cfg, realtime_end, custom
 
@@ -541,7 +546,7 @@ def tab_overview(results, cycle, outlook, yields, zeberg, nowcast,
 
     if rel < 0.6:
         st.warning(
-            f"🗄️ **Data reliability {rel*100:.0f}%** — several series are stale. Use "
+            f"🗄️ **Data reliability {rel*100:.0f}%** — several sources have not been refreshed recently. Use "
             "**↻ Refresh stale** in the sidebar before acting on this read."
         )
     if zeberg is not None:
@@ -574,7 +579,7 @@ def tab_overview(results, cycle, outlook, yields, zeberg, nowcast,
         c4.metric("Inflation (lagging)", f"{cycle.inflation_score:+.2f}σ",
                   help="Inflation is a lagging confirmation, not a phase driver.")
         c5.metric("Data reliability", f"{rel*100:.0f}%",
-                  help="Recency-based overlay: stale series reduce reliability.")
+                  help="Refresh-based overlay: recently synced sources increase reliability.")
         st.info(z.blurb)
     else:
         meta = PHASES[cycle.phase]
@@ -587,7 +592,7 @@ def tab_overview(results, cycle, outlook, yields, zeberg, nowcast,
                   delta_color="off", help=_rec_help)
         c4.metric("Signal confidence", f"{cycle.confidence*100:.0f}%")
         c5.metric("Data reliability", f"{rel*100:.0f}%",
-                  help="Recency-based overlay: stale series reduce reliability.")
+                  help="Refresh-based overlay: recently synced sources increase reliability.")
         st.info(meta["blurb"])
 
     left, right = st.columns([1.1, 1])
@@ -2135,20 +2140,574 @@ def tab_portfolio(cycle, zeberg, outlook, yields):
         st.caption("Backtest unavailable — needs the Zeberg composite and yield history.")
 
 
+
+# --------------------------------------------------------------------------- #
+# New tab functions — 5-tab layout
+# --------------------------------------------------------------------------- #
+def tab_dashboard(results, cycle, outlook, yields, zeberg, nowcast,
+                  max_age: float, email_cfg: dict, rec_model=None):
+    """Signal-first command center: status strip → composite + curve → outlook."""
+    curve_prob = rec_model.current_prob if (rec_model is not None and rec_model.ok) else None
+    rel, _ = _recency_reliability(results, stale_days=max(7, int(max_age // 24) + 3))
+
+    z = zeberg.state if zeberg is not None else None
+    seq_prob = z.recession_prob if z else cycle.recession_prob
+    try:
+        tgt = float(zeberg.target_duration.iloc[-1]) if zeberg is not None else float("nan")
+        tilt = float(zeberg.tilt_series.iloc[-1]) if zeberg is not None else 0.0
+        capped = bool(zeberg.guardrail_capped.iloc[-1] > 0) if zeberg is not None else False
+    except Exception:
+        tgt, tilt, capped = float("nan"), 0.0, False
+
+    _wei = _latest_value(nowcast.get("WEI")) if nowcast else float("nan")
+    _sahm = _latest_value(nowcast.get("SAHMREALTIME")) if nowcast else float("nan")
+    _regime = compute_regime(
+        z.leading if z else cycle.growth_score,
+        z.coincident if z else None,
+        seq_prob, curve_prob,
+        sahm=None if math.isnan(_sahm) else _sahm,
+        wei=None if math.isnan(_wei) else _wei,
+        reliability=rel,
+    )
+
+    # --- Row 1: status strip ---
+    p1, p2, p3, p4 = st.columns(4)
+    _bc = st.container  # border-container helper
+    try:
+        with p1:
+            with st.container(border=True):
+                st.metric("Regime", z.phase if z else cycle.phase,
+                          delta=f"{_regime.label}  {_regime.score:+.2f}",
+                          delta_color="off")
+        with p2:
+            with st.container(border=True):
+                dur_label = f"~{tgt:.1f}y" if not math.isnan(tgt) else "n/a"
+                st.metric("Duration target", dur_label,
+                          delta="guardrail active" if capped else f"tilt {tilt:+.2f}",
+                          delta_color="off")
+        with p3:
+            with st.container(border=True):
+                rec_delta = f"{curve_prob:.0f}% curve model" if curve_prob is not None else None
+                st.metric("Recession odds", f"{seq_prob:.0f}% macro",
+                          delta=rec_delta, delta_color="off")
+        with p4:
+            with st.container(border=True):
+                st.metric("Conviction", f"{_regime.conviction*100:.0f}%",
+                          delta=_regime.conviction_label, delta_color="off")
+    except TypeError:
+        # Older Streamlit without border parameter
+        with p1:
+            st.metric("Regime", z.phase if z else cycle.phase,
+                      delta=f"{_regime.label}  {_regime.score:+.2f}", delta_color="off")
+        with p2:
+            st.metric("Duration target",
+                      f"~{tgt:.1f}y" if not math.isnan(tgt) else "n/a",
+                      delta="guardrail active" if capped else f"tilt {tilt:+.2f}",
+                      delta_color="off")
+        with p3:
+            st.metric("Recession odds", f"{seq_prob:.0f}% macro",
+                      delta=f"{curve_prob:.0f}% curve" if curve_prob is not None else None,
+                      delta_color="off")
+        with p4:
+            st.metric("Conviction", f"{_regime.conviction*100:.0f}%",
+                      delta=_regime.conviction_label, delta_color="off")
+
+    # --- Row 2: composite chart | yield curve + alert badges ---
+    left, right = st.columns([3, 2])
+    with left:
+        if zeberg is not None:
+            st.plotly_chart(
+                charts.zeberg_composite_chart(
+                    zeberg.leading_series, zeberg.coincident_series,
+                    zeberg.lagging_series, zeberg.switch_events,
+                    ICEBERG_THRESHOLD, SINKING_THRESHOLD),
+                use_container_width=True, key="db_zeberg",
+            )
+        else:
+            st.plotly_chart(charts.cycle_clock(cycle), use_container_width=True,
+                            key="db_cycle_clock")
+
+    with right:
+        latest_yc = {yp.series_id: _latest_value(yields.get(yp.series_id)) for yp in YIELD_CURVE}
+        prior_yc = {yp.series_id: _value_asof(yields.get(yp.series_id), 30) for yp in YIELD_CURVE}
+        st.plotly_chart(
+            charts.yield_curve_chart(YIELD_CURVE, latest_yc, prior_yc, "1M ago"),
+            use_container_width=True, key="db_yield_curve",
+        )
+        # Three compact alert badges
+        _slope = _latest_value(yields.get("T10Y3M")) if yields else float("nan")
+        for sev, msg in [
+            ("red" if _sahm >= 0.50 else "orange" if _sahm >= 0.35 else "green",
+             f"Sahm {_sahm:.2f}  {'trigger' if _sahm >= 0.50 else 'watch' if _sahm >= 0.35 else 'benign'}")
+            if not math.isnan(_sahm) else ("green", "Sahm — n/a"),
+            ("red" if _wei < -1.0 else "orange" if _wei < 0 else "green",
+             f"WEI {_wei:.2f}  {'weak' if _wei < -1.0 else 'soft' if _wei < 0 else 'positive'}")
+            if not math.isnan(_wei) else ("green", "WEI — n/a"),
+            ("orange" if (not math.isnan(_slope) and _slope < 0) else "green",
+             f"Curve 10Y−3M  {_slope:+.2f}pp" if not math.isnan(_slope) else "Curve — n/a"),
+        ]:
+            if sev == "red":
+                st.error(msg)
+            elif sev == "orange":
+                st.warning(msg)
+            else:
+                st.success(msg)
+
+    # Signal divergence warning (shown when leading and coincident disagree)
+    if zeberg is not None:
+        _diverging, _div_msg = _signal_divergence(zeberg.state)
+        if _diverging:
+            st.warning(_div_msg)
+
+    # --- Row 3: bond outlook panels ---
+    st.markdown("---")
+    oc1, oc2, oc3 = st.columns(3)
+    for col, seg, label in [(oc1, outlook.short, "Short end  ≤2Y"),
+                             (oc2, outlook.long, "Long end  10Y+")]:
+        with col:
+            try:
+                with st.container(border=True):
+                    st.markdown(f"**{label}**")
+                    color = "green" if "Lower" in seg.bias else ("red" if "Higher" in seg.bias else "gray")
+                    st.markdown(f":{color}[{seg.bias}]  ·  {seg.conviction}")
+                    if seg.rationale:
+                        st.caption(seg.rationale[0])
+            except TypeError:
+                st.markdown(f"**{label}**")
+                color = "green" if "Lower" in seg.bias else ("red" if "Higher" in seg.bias else "gray")
+                st.markdown(f":{color}[{seg.bias}]  ·  {seg.conviction}")
+    with oc3:
+        try:
+            with st.container(border=True):
+                st.markdown("**Curve shape**")
+                st.markdown(outlook.curve_bias)
+                if zeberg is not None:
+                    st.caption(zeberg.state.bonds)
+        except TypeError:
+            st.markdown(f"**Curve shape**  ·  {outlook.curve_bias}")
+
+    # Email alert trigger (if enabled)
+    if email_cfg.get("enabled", False) and nowcast is not None:
+        _red_alerts = []
+        if not math.isnan(_sahm) and _sahm >= 0.50:
+            _red_alerts.append(f"Sahm trigger active ({_sahm:.2f}).")
+        if not math.isnan(_wei) and _wei < -1.0:
+            _red_alerts.append(f"WEI weak ({_wei:.2f}).")
+        if _red_alerts:
+            _alert_key = "|".join(_red_alerts)
+            _now_ts = datetime.utcnow().timestamp()
+            _cooldown = max(15, int(email_cfg.get("cooldown_min", 240))) * 60
+            if (_alert_key != st.session_state.get("email_alert_key") or
+                    (_now_ts - float(st.session_state.get("email_alert_sent_ts", 0))) >= _cooldown):
+                ok, _ = send_email_alert(
+                    email_cfg,
+                    "Macro dashboard: high-severity alert",
+                    f"High-severity alerts — {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}\n\n"
+                    + "\n".join(_red_alerts),
+                )
+                if ok:
+                    st.session_state["email_alert_key"] = _alert_key
+                    st.session_state["email_alert_sent_ts"] = _now_ts
+
+    # Briefing download
+    _brief = _briefing_markdown(zeberg, cycle, outlook, _regime, curve_prob, rel)
+    st.download_button("Download briefing", _brief.encode("utf-8"),
+                       file_name="macro_briefing.md", mime="text/markdown",
+                       key="dl_brief_db")
+
+
+def tab_rates(yields, market, external, auctions, flow_market):
+    """Full rates picture: curve dominant, spreads & decomposition, then expanders."""
+    import plotly.graph_objects as go
+
+    latest = {yp.series_id: _latest_value(yields.get(yp.series_id)) for yp in YIELD_CURVE}
+    prior = {yp.series_id: _value_asof(yields.get(yp.series_id), 30) for yp in YIELD_CURVE}
+
+    # Dominant yield curve
+    st.plotly_chart(
+        charts.yield_curve_chart(YIELD_CURVE, latest, prior, "1M ago"),
+        use_container_width=True, key="rt_curve",
+    )
+
+    # Key level strip
+    lvl_cols = st.columns(6)
+    for col, sid in zip(lvl_cols, ["DGS3MO", "DGS2", "DGS5", "DGS10", "DGS30"]):
+        yp = YIELD_BY_ID.get(sid)
+        cur, pre = latest.get(sid), prior.get(sid)
+        delta = (cur - pre) if (cur == cur and pre == pre) else None
+        col.metric(yp.label if yp else sid, f"{_fmt(cur)}%",
+                   delta=f"{delta:+.2f}pp" if delta is not None else None)
+    spread_2s10s = latest.get("DGS10", float("nan")) - latest.get("DGS2", float("nan"))
+    lvl_cols[5].metric("10Y−2Y", f"{_fmt(spread_2s10s)}pp")
+
+    # Spreads table + 10Y decomposition side by side
+    sp_col, dec_col = st.columns(2)
+    with sp_col:
+        st.markdown("**Curve spreads**")
+        spread_rows = []
+        for spec in CURVE_SPREADS:
+            s = yields.get(spec["id"])
+            v = _latest_value(s) if s is not None else float("nan")
+            p = _value_asof(s, 30) if s is not None else float("nan")
+            chg = v - p if not (math.isnan(v) or math.isnan(p)) else float("nan")
+            spread_rows.append({"Spread": spec["label"], "Level (pp)": v, "Δ 1M": chg})
+        sdf = pd.DataFrame(spread_rows)
+        st.dataframe(
+            sdf.style.format({"Level (pp)": "{:+.2f}", "Δ 1M": "{:+.2f}"}, na_rep="—")
+            .map(lambda v: _rdylgn(v, -1, 1) if isinstance(v, (int, float)) else "",
+                 subset=["Level (pp)"]),
+            use_container_width=True, height=240,
+        )
+
+    with dec_col:
+        st.markdown("**10Y decomposition**")
+        nom = _latest_value(yields.get("DGS10"))
+        real = _latest_value(yields.get("DFII10"))
+        be = _latest_value(yields.get("T10YIE"))
+        tp = _latest_value(yields.get("THREEFYTP10"))
+        dc1, dc2 = st.columns(2)
+        dc1.metric("Nominal 10Y", f"{_fmt(nom)}%")
+        dc1.metric("Real (TIPS)", f"{_fmt(real)}%")
+        dc2.metric("Breakeven", f"{_fmt(be)}%")
+        dc2.metric("Term premium", f"{_fmt(tp)}%")
+        if not (math.isnan(real) or math.isnan(be)):
+            st.caption(f"Real {_fmt(real)} + BE {_fmt(be)} = {_fmt(real+be)}% "
+                       f"(nominal {_fmt(nom)}%).")
+
+    # Expanders for secondary content
+    with st.expander("Rate history & curve surface", expanded=False):
+        hist = {sid: yields.get(sid) for sid in ["DGS3MO", "DGS2", "DGS5", "DGS10", "DGS30"]}
+        labels = {yp.series_id: yp.label for yp in YIELD_CURVE}
+        st.plotly_chart(charts.yield_history_chart(hist, labels),
+                        use_container_width=True, key="rt_history")
+        for spec in CURVE_SPREADS:
+            s = yields.get(spec["id"])
+            if s is not None and not s.empty:
+                recent = s[s.index >= s.index[-1] - pd.Timedelta(days=365 * 8)]
+                monthly = recent.resample("ME").last().dropna()
+                st.plotly_chart(charts.spread_chart(monthly, spec["label"]),
+                                use_container_width=True, key=f"rt_spread_{spec['id']}")
+        surface = _build_surface(yields)
+        if surface is not None:
+            df_s, maturities = surface
+            st.plotly_chart(charts.curve_surface(df_s, maturities),
+                            use_container_width=True, key="rt_surface")
+
+    with st.expander("Cross-asset & global rates", expanded=False):
+        if market is not None and not market.empty:
+            mcols = st.columns(min(4, len(market.columns)))
+            for i, ticker in enumerate(market.columns):
+                s = market[ticker].dropna()
+                if s.empty:
+                    continue
+                cur = s.iloc[-1]
+                prev = s.iloc[-min(len(s), 22)]
+                chg = (cur / prev - 1) * 100 if prev else float("nan")
+                mcols[i % len(mcols)].metric(
+                    MARKET_TICKERS.get(ticker, ticker), f"{cur:,.2f}",
+                    delta=f"{chg:+.1f}%" if not math.isnan(chg) else None,
+                )
+            norm = market.dropna().apply(lambda c: c / c.iloc[0] * 100 if c.iloc[0] else c)
+            norm = norm.rename(columns=MARKET_TICKERS)
+            fig_ca = go.Figure()
+            for col in norm.columns:
+                fig_ca.add_trace(go.Scatter(x=norm.index, y=norm[col], mode="lines", name=col))
+            fig_ca.update_layout(template="plotly_dark", paper_bgcolor="#0d1117",
+                                 plot_bgcolor="#161b22", height=280,
+                                 margin=dict(l=4, r=4, t=8, b=40),
+                                 legend=dict(orientation="h", y=-0.15, font=dict(size=10)))
+            st.plotly_chart(fig_ca, use_container_width=True, key="rt_cross_asset")
+
+        gl_map = {
+            "IRLTLT01USM156N": "US 10Y", "IRLTLT01DEM156N": "Germany 10Y",
+            "IRLTLT01JPM156N": "Japan 10Y", "IRLTLT01GBM156N": "UK 10Y",
+        }
+        gl_cols = {lbl: external[sid].dropna()
+                   for sid, lbl in gl_map.items()
+                   if sid in external and not external[sid].dropna().empty}
+        if gl_cols:
+            gdf = pd.DataFrame(gl_cols).dropna(how="all").sort_index()
+            if not gdf.empty:
+                gc = st.columns(min(4, len(gdf.columns)))
+                for i, col in enumerate(gdf.columns):
+                    s2 = gdf[col].dropna()
+                    cur2 = float(s2.iloc[-1])
+                    prev2 = float(s2.iloc[-2]) if len(s2) > 1 else float("nan")
+                    gc[i % len(gc)].metric(col, f"{cur2:.2f}%",
+                                           delta=f"{(cur2-prev2):+.2f}pp" if not math.isnan(prev2) else None)
+                fig_gl = go.Figure()
+                for col in gdf.columns:
+                    fig_gl.add_trace(go.Scatter(x=gdf.index, y=gdf[col], mode="lines", name=col))
+                fig_gl.update_layout(template="plotly_dark", paper_bgcolor="#0d1117",
+                                     plot_bgcolor="#161b22", height=280,
+                                     margin=dict(l=4, r=4, t=8, b=40),
+                                     yaxis_title="Yield (%)",
+                                     legend=dict(orientation="h", y=-0.15, font=dict(size=10)))
+                st.plotly_chart(fig_gl, use_container_width=True, key="rt_global")
+
+    with st.expander("Policy & positioning", expanded=False):
+        path = _build_policy_path_proxy(external)
+        pc1, pc2, pc3 = st.columns(3)
+        pc1.metric("SOFR", f"{_fmt(_latest_value(external.get('SOFR')))}%")
+        pc2.metric("Fed upper", f"{_fmt(_latest_value(external.get('DFEDTARU')))}%")
+        pc3.metric("Fed lower", f"{_fmt(_latest_value(external.get('DFEDTARL')))}%")
+        if not path.empty:
+            fig_pp = go.Figure()
+            fig_pp.add_trace(go.Scatter(x=path["Years"], y=path["Implied rate (%)"],
+                                        mode="lines+markers", line=dict(color="#58a6ff", width=2)))
+            fig_pp.update_layout(template="plotly_dark", paper_bgcolor="#0d1117",
+                                 plot_bgcolor="#161b22", height=220,
+                                 margin=dict(l=4, r=4, t=8, b=8),
+                                 xaxis_title="Horizon (years)", yaxis_title="Rate (%)")
+            st.plotly_chart(fig_pp, use_container_width=True, key="rt_policy_path")
+
+        prow = []
+        for sid, lbl in [("TREAST", "Foreign holdings (TIC)"), ("RRPONTSYD", "Overnight RRP"),
+                          ("WTREGEN", "Treasury General Account"), ("WALCL", "Fed balance sheet")]:
+            s = external.get(sid)
+            if s is None or s.dropna().empty:
+                continue
+            cur = float(s.dropna().iloc[-1])
+            prev = float(s.dropna().iloc[-2]) if len(s.dropna()) > 1 else float("nan")
+            prow.append({"Series": lbl, "Latest": cur,
+                         "1-step Δ": cur - prev if not math.isnan(prev) else float("nan")})
+        if prow:
+            st.dataframe(pd.DataFrame(prow).style.format(
+                {"Latest": "{:.2f}", "1-step Δ": "{:+.2f}"}),
+                use_container_width=True)
+
+        if flow_market is not None and not flow_market.empty:
+            etf_rows = []
+            for ticker in flow_market.columns:
+                px = flow_market[ticker].dropna()
+                if len(px) >= 30:
+                    etf_rows.append({"ETF": ticker,
+                                     "1M return (%)": (px.iloc[-1] / px.iloc[-22] - 1) * 100})
+            if etf_rows:
+                st.caption("Rates ETF tape")
+                st.dataframe(pd.DataFrame(etf_rows).style.format({"1M return (%)": "{:+.2f}"}),
+                             use_container_width=True)
+
+        if auctions is not None and not auctions.empty:
+            st.markdown("**Treasury auction analytics**")
+            ac1, ac2, ac3 = st.columns(3)
+            if "offering_amount" in auctions.columns:
+                ac1.metric("Offered (last 20)",
+                           f"${float(auctions['offering_amount'].dropna().head(20).sum())/1e9:,.1f}bn")
+            if "bid_to_cover_ratio" in auctions.columns:
+                ac2.metric("Avg bid-to-cover",
+                           f"{float(auctions['bid_to_cover_ratio'].dropna().head(20).mean()):.2f}")
+            if "tail" in auctions.columns and not auctions["tail"].dropna().empty:
+                ac3.metric("Avg tail",
+                           _fmt(float(auctions["tail"].dropna().head(20).mean()), 3))
+            show_cols = [c for c in ["auction_date", "security_term", "offering_amount",
+                                     "bid_to_cover_ratio", "high_yield", "tail"]
+                         if c in auctions.columns]
+            st.dataframe(auctions[show_cols].head(20).style.format(
+                {"offering_amount": "${:,.0f}", "bid_to_cover_ratio": "{:.2f}",
+                 "high_yield": "{:.3f}", "tail": "{:.3f}"}, na_rep="—"),
+                use_container_width=True, height=300)
+
+
+def tab_positioning(cycle, zeberg, outlook, yields, results):
+    """Portfolio allocation, scenario stress, MC fan, and RV ideas."""
+    import plotly.graph_objects as go
+
+    zstate = zeberg.state if zeberg is not None else None
+    yl = {yp.series_id: _latest_value(yields.get(yp.series_id)) for yp in YIELD_CURVE}
+    slope = yields.get("T10Y3M")
+    yl["_T10Y3M"] = _latest_value(slope) if slope is not None else float("nan")
+
+    # Inputs
+    ic1, ic2, ic3 = st.columns([1.3, 1, 1])
+    capital = ic1.number_input("Capital ($)", min_value=1000.0, value=100_000.0,
+                               step=1000.0, format="%.0f", key="pos_capital")
+    risk = ic2.radio("Risk posture", ["Defensive", "Neutral", "Aggressive"],
+                     index=1, horizontal=False, key="pos_risk")
+    rec = build_recommendation(cycle, zstate, outlook, yl, capital=capital, risk_posture=risk)
+    ic3.metric("Duration tilt", f"{rec.duration_tilt:+.2f}",
+               help="−1 = fully defensive, +1 = max long duration.")
+
+    # Allocation row
+    al1, al2, al3, al4 = st.columns([2, 2, 1, 1])
+    with al1:
+        st.plotly_chart(
+            charts.allocation_donut([b.bucket.label for b in rec.buckets],
+                                    [b.weight for b in rec.buckets]),
+            use_container_width=True, key="pos_donut",
+        )
+    with al2:
+        st.plotly_chart(charts.duration_tilt_gauge(rec.duration_tilt),
+                        use_container_width=True, key="pos_tilt")
+
+    dgs10 = yields.get("DGS10")
+    vol_pp = (float(dgs10.dropna().diff().std() * (252 ** 0.5))
+              if dgs10 is not None and len(dgs10.dropna()) > 60 else 1.0)
+    risk_m = compute_risk(rec.buckets, capital, yield_vol_pp=vol_pp)
+
+    with al3:
+        st.metric("Duration", f"{risk_m.duration:.1f}y")
+        st.metric("Convexity", f"{risk_m.convexity:.0f}")
+    with al4:
+        st.metric("DV01 ($/bp)", f"${risk_m.dv01:,.0f}")
+        st.metric("1y VaR", f"${risk_m.var95_1y:,.0f}")
+
+    # Scenario stress
+    st.markdown("---")
+    st.markdown("**Scenario stress**")
+    preset_names = list(SCENARIO_PRESETS.keys())
+    selected = st.multiselect("Presets", options=preset_names, default=preset_names,
+                              key="pos_presets", label_visibility="collapsed")
+    sc1, sc2 = st.columns([1, 3])
+    with sc1:
+        shock_bp = st.slider("Parallel shock (bp)", -200, 200, 100, 5, key="pos_shock")
+        p_pct, p_usd = reprice_parallel(rec.buckets, float(capital), float(shock_bp))
+        st.metric(f"{shock_bp:+.0f}bp PnL", f"{p_pct:+.2f}%",
+                  delta=f"${p_usd:,.0f}", delta_color="off")
+    with sc2:
+        presets = {k: SCENARIO_PRESETS[k] for k in selected} if selected else {}
+        scenarios = run_scenarios(rec.buckets, float(capital), presets=presets) if presets else []
+        if scenarios:
+            sdf = pd.DataFrame([{
+                "Scenario": s.name,
+                "Shocks S/M/L (bp)": (f"{s.shock_bp.get('short', 0):+.0f}/"
+                                       f"{s.shock_bp.get('medium', 0):+.0f}/"
+                                       f"{s.shock_bp.get('long', 0):+.0f}"),
+                "P&L (%)": s.portfolio_pnl_pct,
+                "P&L ($)": s.portfolio_pnl_usd,
+            } for s in scenarios]).sort_values("P&L ($)", ascending=False)
+            st.dataframe(
+                sdf.style.format({"P&L (%)": "{:+.2f}%", "P&L ($)": "${:+,.0f}"})
+                .map(lambda v: _rdylgn(v, -4, 4) if isinstance(v, (int, float)) else "",
+                     subset=["P&L (%)"]),
+                use_container_width=True, height=280,
+            )
+
+    # Expanders
+    with st.expander("Bucket detail & reasoning", expanded=False):
+        for b in rec.buckets:
+            st.markdown(f"**{b.bucket.label}  ·  {b.bucket.maturity}** — "
+                        f"{b.weight*100:.0f}%  ·  ${b.amount:,.0f}")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Carry", f"{_fmt(b.carry)}%")
+            m2.metric("Roll-down", f"{_fmt(b.rolldown)}%")
+            m3.metric("Est. 12m return", f"{_fmt(b.est_return_12m)}%")
+            m4.metric("Yield", f"{_fmt(b.rep_yield)}%")
+            for line in b.rationale:
+                st.markdown(f"- {line}")
+
+    with st.expander("Monte Carlo & track record", expanded=False):
+        port_carry = sum(b.weight * (b.carry if not math.isnan(b.carry) else 0.0)
+                         for b in rec.buckets)
+        fan = simulate_duration_fan(risk_m.duration, risk_m.convexity, port_carry, vol_pp)
+        _x = list(fan.horizons)
+        fig_mc = go.Figure()
+        fig_mc.add_trace(go.Scatter(x=_x + _x[::-1], y=fan.p95 + fan.p05[::-1],
+                                    fill="toself", fillcolor="rgba(88,166,255,0.10)",
+                                    line=dict(width=0), name="5–95%"))
+        fig_mc.add_trace(go.Scatter(x=_x + _x[::-1], y=fan.p75 + fan.p25[::-1],
+                                    fill="toself", fillcolor="rgba(88,166,255,0.22)",
+                                    line=dict(width=0), name="25–75%"))
+        fig_mc.add_trace(go.Scatter(x=_x, y=fan.p50,
+                                    line=dict(color="#58a6ff", width=2), name="Median"))
+        fig_mc.update_layout(template="plotly_dark", paper_bgcolor="#0d1117",
+                             plot_bgcolor="#161b22", height=280,
+                             margin=dict(l=4, r=4, t=8, b=40),
+                             xaxis_title="Horizon (months)",
+                             yaxis_title="Cumulative return (%)",
+                             legend=dict(orientation="h", y=-0.15, font=dict(size=10)))
+        st.plotly_chart(fig_mc, use_container_width=True, key="pos_mc_fan")
+        fm1, fm2, fm3 = st.columns(3)
+        fm1.metric("12m median", f"{fan.p50[11]:+.2f}%")
+        fm2.metric("12m 5–95% range", f"{fan.p05[11]:+.1f}% … {fan.p95[11]:+.1f}%")
+        fm3.metric("12m loss probability", f"{fan.prob_loss_12m:.0f}%")
+
+        if zeberg is not None and yields:
+            bt_pf = backtest_rotator(target_duration=zeberg.target_duration,
+                                     tilt=zeberg.tilt_series, yields=yields, tx_cost_bp=2.0)
+            if bt_pf is not None and not bt_pf.stats.empty:
+                st.markdown("**Strategy track record**")
+                st.plotly_chart(
+                    charts.yield_history_chart(
+                        {c: bt_pf.equity[c] for c in bt_pf.equity.columns},
+                        {c: c for c in bt_pf.equity.columns}),
+                    use_container_width=True, key="pos_track_equity",
+                )
+                st.dataframe(bt_pf.stats.style.format(
+                    {"CAGR": "{:.2f}%", "Vol": "{:.2f}%",
+                     "Sharpe": "{:.2f}", "MaxDD": "{:.2f}%"}),
+                    use_container_width=True)
+                tr1, tr2, tr3 = st.columns(3)
+                tr1.metric("Sample", f"{bt_pf.n_months} months")
+                tr2.metric("Annual turnover", f"{bt_pf.turnover_annual*100:.0f}%")
+                tr3.metric("RISK_OFF / RISK_ON avg",
+                           f"{bt_pf.avg_riskoff_ret:+.2f}% / {bt_pf.avg_riskon_ret:+.2f}%")
+                r_strat = (bt_pf.returns["Strategy"].dropna()
+                           if "Strategy" in getattr(bt_pf, "returns", pd.DataFrame()).columns
+                           else pd.Series(dtype=float))
+                if not r_strat.empty:
+                    def _cum(s): return float((1 + s).prod() - 1) * 100.0 if len(s) else float("nan")
+                    ytd = r_strat[r_strat.index.year == r_strat.index[-1].year]
+                    yc1, yc2, yc3, yc4 = st.columns(4)
+                    yc1.metric("YTD", f"{_cum(ytd):+.2f}%")
+                    yc2.metric("Trailing 3m", f"{_cum(r_strat.tail(3)):+.2f}%")
+                    yc3.metric("Trailing 6m", f"{_cum(r_strat.tail(6)):+.2f}%")
+                    yc4.metric("Trailing 12m", f"{_cum(r_strat.tail(12)):+.2f}%")
+
+    with st.expander("RV trade ideas & custom shock", expanded=False):
+        market_state = zeberg.state.market_state if zeberg is not None else "RISK_ON"
+        ideas = rv_ideas(yields, market_state=market_state)
+        if ideas:
+            idf = pd.DataFrame([{
+                "Structure": i.name, "Level": i.level, "Unit": i.unit,
+                "Z-score": i.zscore, "Percentile": i.percentile, "Idea": i.idea,
+            } for i in ideas]).sort_values("Z-score")
+            st.dataframe(
+                idf.style.format({"Level": "{:.2f}", "Z-score": "{:+.2f}",
+                                  "Percentile": "{:.0f}%"})
+                .map(lambda v: _rdylgn(v, -2.5, 2.5) if isinstance(v, (int, float)) else "",
+                     subset=["Z-score"]),
+                use_container_width=True, height=220,
+            )
+        cc1, cc2, cc3, cc4 = st.columns([1, 1, 1, 1])
+        short_bp = cc1.number_input("Short (bp)", -300, 300, 0, 5, key="pos_cshort")
+        medium_bp = cc2.number_input("Medium (bp)", -300, 300, 0, 5, key="pos_cmedium")
+        long_bp = cc3.number_input("Long (bp)", -300, 300, 0, 5, key="pos_clong")
+        if cc4.button("Run custom", key="pos_crun"):
+            cs = run_custom_scenario(rec.buckets, float(capital), "Custom",
+                                     float(short_bp), float(medium_bp), float(long_bp))
+            st.metric("Custom PnL", f"{cs.portfolio_pnl_pct:+.2f}%",
+                      delta=f"${cs.portfolio_pnl_usd:,.0f}", delta_color="off")
+
+
+def tab_research(results, cycle, zeberg, nowcast, rec_model, yields,
+                 market, external, max_age, api_key, start):
+    """Three expanders: KPI Scan | Cycle Mechanics | Signal Diagnostics."""
+    with st.expander("Macro KPI Scan", expanded=False):
+        tab_kpis(results)
+
+    with st.expander("Cycle Mechanics", expanded=False):
+        if zeberg is not None:
+            tab_zeberg(zeberg, results, yields, market, external, rec_model)
+        else:
+            st.warning("Insufficient history to build the composite indices.")
+
+    with st.expander("Signal Diagnostics", expanded=False):
+        tab_diagnostics(results, cycle, zeberg, nowcast, rec_model, max_age, api_key, start)
+
+
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 def main() -> None:
-    _htitle, _hgear = st.columns([0.86, 0.14])
+    _htitle, _hgear = st.columns([0.92, 0.08])
     with _htitle:
-        st.title("📈 Macro Business-Cycle Dashboard")
+        st.title("Macro Business-Cycle Dashboard")
     with _hgear:
         api_key, start, max_age, email_cfg, realtime_end, custom = settings_panel()
-    st.caption("Track the cycle, read the KPIs, and frame the bond/yield outlook.")
     st.caption(
-        "⚠️ **Educational / research tool — heuristic signals, not investment advice.** "
-        "Outputs are model estimates, not forecasts or recommendations; validate independently "
-        "before any trading decision."
+        "⚠️ Educational / research tool — heuristic signals, not investment advice. "
+        "Validate independently before any trading decision."
     )
 
     if not api_key:
@@ -2180,62 +2739,31 @@ def main() -> None:
 
     cycle = detect_cycle(results)
     zeberg = analyze_zeberg(results, yields=yields, external=external)
-    zstate = zeberg.state if zeberg is not None else None
-
-    # Calibrated 12m-ahead recession probability (probit on 10Y-3M vs USREC).
-    # This is an INDEPENDENT, yield-curve-only forecast. It is shown as a
-    # cross-check next to the macro-sequencing probability rather than used to
-    # overwrite it. Overwriting previously produced a contradictory display —
-    # e.g. a "Contraction" phase (coincident composite deeply negative) shown
-    # next to a 9% reading, because the 10Y-3M curve had re-steepened while
-    # real activity was still weak. The two engines measure different things
-    # (forward curve-implied odds vs current activity), so both are surfaced.
     rec_model = fit_recession_model(api_key)
+    outlook = build_outlook(cycle, results, zeberg.state if zeberg is not None else None)
 
-    outlook = build_outlook(cycle, results, zstate)
-
-    if errors:
-        with st.expander(f"⚠️ {len(errors)} series failed to load", expanded=False):
-            for sid, msg in errors.items():
-                st.caption(f"**{sid}**: {msg}")
-    if nowcast_errors:
-        with st.expander(f"⚠️ {len(nowcast_errors)} nowcast series failed to load", expanded=False):
-            for sid, msg in nowcast_errors.items():
-                st.caption(f"**{sid}**: {msg}")
-    if external_errors:
-        with st.expander(f"⚠️ {len(external_errors)} external series failed to load", expanded=False):
-            for sid, msg in external_errors.items():
-                st.caption(f"**{sid}**: {msg}")
+    for err_label, err_dict in [("KPI", errors), ("nowcast", nowcast_errors),
+                                 ("external", external_errors)]:
+        if err_dict:
+            with st.expander(f"⚠️ {len(err_dict)} {err_label} series failed", expanded=False):
+                for sid, msg in err_dict.items():
+                    st.caption(f"**{sid}**: {msg}")
 
     market = load_market(max_age)
     flow_market = load_flow_market(max_age)
 
-    tabs = st.tabs([
-        "🧭 Overview", "🧊 Zeberg Cycle", "📊 KPIs", "📉 Yields & Curves",
-        "🎯 Bond Outlook", "💰 Portfolio", "🧪 Scenarios & RV", "🌐 Cross-Asset",
-        "🛰️ Externals", "🔬 Diagnostics", "📚 Guide",
-    ])
+    tabs = st.tabs(["Dashboard", "Rates", "Positioning", "Research", "Guide"])
     with tabs[0]:
-        tab_overview(results, cycle, outlook, yields, zeberg, nowcast, max_age, email_cfg, rec_model)
+        tab_dashboard(results, cycle, outlook, yields, zeberg, nowcast,
+                      max_age, email_cfg, rec_model)
     with tabs[1]:
-        tab_zeberg(zeberg, results, yields, market, external, rec_model)
+        tab_rates(yields, market, external, auctions, flow_market)
     with tabs[2]:
-        tab_kpis(results)
+        tab_positioning(cycle, zeberg, outlook, yields, results)
     with tabs[3]:
-        tab_yields(yields)
+        tab_research(results, cycle, zeberg, nowcast, rec_model, yields,
+                     market, external, max_age, api_key, start)
     with tabs[4]:
-        tab_outlook(cycle, outlook, results)
-    with tabs[5]:
-        tab_portfolio(cycle, zeberg, outlook, yields)
-    with tabs[6]:
-        tab_scenarios(cycle, zeberg, outlook, yields)
-    with tabs[7]:
-        tab_cross_asset(market)
-    with tabs[8]:
-        tab_externals(external, auctions, flow_market)
-    with tabs[9]:
-        tab_diagnostics(results, cycle, zeberg, nowcast, rec_model, max_age, api_key, start)
-    with tabs[10]:
         tab_guide(results, zeberg, yields)
 
 

@@ -93,6 +93,34 @@ def get_meta(series_id: str) -> dict | None:
     }
 
 
+def get_latest_meta(series_id: str) -> dict | None:
+    """Return newest metadata row for a base series id.
+
+    Includes ALFRED-vintage cache ids (``<series_id>__rt_...``) so callers can
+    evaluate freshness without needing to know which key variant was used.
+    """
+    init_db()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT series_id, source, last_fetched, fetch_start, first_obs, last_obs, rows "
+            "FROM series_meta "
+            "WHERE series_id = ? OR series_id LIKE ? "
+            "ORDER BY last_fetched DESC LIMIT 1",
+            (series_id, f"{series_id}__rt_%"),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "series_id": row[0],
+        "source": row[1],
+        "last_fetched": row[2],
+        "fetch_start": row[3],
+        "first_obs": row[4],
+        "last_obs": row[5],
+        "rows": row[6],
+    }
+
+
 def _age_hours(iso_ts: str | None) -> float:
     if not iso_ts:
         return float("inf")
